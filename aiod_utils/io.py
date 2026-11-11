@@ -1,5 +1,6 @@
 import os
 import warnings
+import xml.etree.ElementTree as ET
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -10,7 +11,10 @@ import numpy as np
 import pandas as pd
 from bioio import BioImage, writers
 from bioio.plugins import get_plugins
-from bioio_base.exceptions import InvalidDimensionOrderingError
+from bioio_base.exceptions import (
+    InvalidDimensionOrderingError,
+    UnsupportedFileFormatError,
+)
 from bioio_base.reader import Reader
 
 PathLike = str | Path
@@ -75,17 +79,117 @@ def prefetch_bioformats() -> str:
     return str(scyjava.jimport("loci.formats.FormatTools").VERSION)
 
 
-def _guess_reader(fpath: PathLike) -> type[Reader] | None:
-    ext = "".join(Path(fpath).suffixes).lower()
+# Bio-Formats claims these, but for tabular text or the metadata companions of
+# other multi-file formats, so a file with one is rarely an image to segment.
+# Claiming them would also hijack e.g. CSV drops in napari
+EXCLUDED_EXTENSIONS = frozenset({".txt", ".csv", ".xml", ".html"})
+BIOFORMATS_PLUGIN = "bioio-bioformats"
+
+
+def _reader_extensions() -> dict[str, list[str]]:
+    """Map each readable extension to the installed bioio plugins claiming it."""
+    mapping = {
+        ext: [plugin.entrypoint.name for plugin in plugins]
+        for ext, plugins in get_plugins(use_cache=True).items()
+        if ext not in EXCLUDED_EXTENSIONS
+    }
+    # bioio-ome-zarr only lists .zarr, but .ome.zarr must stay one extension
+    mapping.setdefault(".ome.zarr", ["bioio-ome-zarr"])
+    return mapping
+
+
+def _match_extension(fname: str, extensions: Sequence[str]) -> str | None:
+    """Longest matching extension, so e.g. .ome.tiff wins over .tiff."""
+    fname = fname.lower()
+    for ext in sorted(extensions, key=len, reverse=True):
+        if fname.endswith(ext):
+            return ext
+    return None
+
+
+def _bioformats_reader() -> type[Reader]:
+    from bioio_bioformats import Reader as BioformatsReader
+
+    _configure_bioformats_jvm()
+    return BioformatsReader
+
+
+def _ome_companion(fpath: Path) -> Path | None:
+    """
+    Companion metadata file of a binary-only OME-TIFF, or None if the file
+    carries its own metadata (or is not OME at all).
+
+    Binary-only members embed just a pointer to the companion, which holds
+    the scale and the layout of the whole fileset (e.g. one file per channel).
+    """
+    import tifffile
+
     try:
-        if ext.endswith((".ome.tiff", ".ome.tif")):
-            from bioio_ome_tiff import Reader as OMETiffReader
+        with tifffile.TiffFile(fpath) as tif:
+            if not tif.is_ome:
+                return None
+            omexml = tif.pages.first.description
+    except (OSError, tifffile.TiffFileError):
+        return None
+    try:
+        root = ET.fromstring(omexml)
+    except ET.ParseError:
+        return None
+    for elem in root:
+        if elem.tag.rpartition("}")[2] == "BinaryOnly":
+            # The spec makes MetadataFile relative to the member file
+            return fpath.parent / elem.get("MetadataFile", "")
+    return None
 
-            return OMETiffReader
-        elif ext.endswith((".tif", ".tiff")):
-            from bioio_tifffile import Reader as TiffReader
 
+def _guess_tiff_reader(fpath: Path) -> type[Reader]:
+    from bioio_ome_tiff import Reader as OMETiffReader
+    from bioio_tifffile import Reader as TiffReader
+
+    if (companion := _ome_companion(fpath)) is not None:
+        message = (
+            f"{fpath.name} is a binary-only OME-TIFF: its scale and the rest of "
+            f"its fileset (e.g. other channels) are described in {companion.name}"
+        )
+        if not companion.is_file():
+            warnings.warn(
+                f"{message}, which was not found. Reading it as a plain TIFF, so "
+                "its scale is unreliable and other channels are missing.",
+                stacklevel=3,
+            )
             return TiffReader
+        try:
+            # Bio-Formats follows the pointer, so this reads the whole fileset,
+            # the same as opening the companion itself
+            return _bioformats_reader()
+        except ModuleNotFoundError:
+            warnings.warn(
+                f"{message}, which needs aiod_utils[bioformats] to read. Reading "
+                "it as a plain TIFF, so its scale is unreliable and other "
+                "channels are missing.",
+                stacklevel=3,
+            )
+            return TiffReader
+    # Files are often OME-TIFF without the .ome in their name, and tifffile
+    # would drop their metadata. Unreadable files keep the extension's reader,
+    # so the error surfaces where they are loaded
+    is_ome_name = fpath.name.lower().endswith((".ome.tiff", ".ome.tif"))
+    try:
+        if OMETiffReader.is_supported_image(str(fpath)):
+            return OMETiffReader
+    except (UnsupportedFileFormatError, OSError):
+        pass
+    if is_ome_name and not fpath.exists():
+        return OMETiffReader
+    return TiffReader
+
+
+def _guess_reader(fpath: PathLike) -> type[Reader] | None:
+    fpath = Path(fpath)
+    ext = "".join(fpath.suffixes).lower()
+    try:
+        if ext.endswith((".tif", ".tiff")):
+            return _guess_tiff_reader(fpath)
         elif ext.endswith((".zarr", ".ome.zarr")):
             from bioio_ome_zarr import Reader as ZarrReader
 
@@ -106,15 +210,19 @@ def _guess_reader(fpath: PathLike) -> type[Reader] | None:
             from bioio_lif import Reader as LIFReader
 
             return LIFReader
-        else:
-            # Long tail of formats with no dedicated lightweight reader: fall
-            # back to bioio-bioformats if the (optional, heavy) extra is
-            # installed, otherwise let the except block below point the user
-            # at it, or at pre-converting with bioformats2raw.
-            from bioio_bioformats import Reader as BioformatsReader
+        # Long tail of formats with no dedicated lightweight reader: fall back
+        # to bioio-bioformats where it claims the extension. Without the
+        # (optional, heavy) extra its claims are unknown, so the except block
+        # below points the user at it, or at pre-converting with bioformats2raw
+        extensions = _reader_extensions()
+        match = _match_extension(fpath.name, extensions)
+        if match is not None and BIOFORMATS_PLUGIN in extensions[match]:
+            return _bioformats_reader()
+        import bioio_bioformats  # noqa: F401
 
-            _configure_bioformats_jvm()
-            return BioformatsReader
+        # Bio-Formats is installed but can't read this: let the caller try any
+        # other installed plugin (e.g. napari falling through to other readers)
+        return None
     except ModuleNotFoundError as e:
         message = (
             f"Recommended reader plugin {e.name} for file extension {ext} not installed"
@@ -168,20 +276,10 @@ def get_image_id(img_path: str | Path) -> ImageId:
         raise ValueError(
             f"Image path {img_path} has no extension, which is not supported!"
         )
-    name_lower = name.lower()
-
-    # get_plugins() returns extensions from all installed bioio reader plugins
-    extension_mapping = get_plugins(use_cache=True)
-    candidates = set(extension_mapping)
-    # bioio-ome-zarr reader only lists .zarr as supported (not .ome.zarr!)
-    # So add .ome.zarr manually (for now)
-    candidates.add(".ome.zarr")
-
-    # Match the longest recognized extension against the filename's end
-    # We match bioio and match e.g. .ome.tiff first over .tiff
-    for ext in sorted(candidates, key=len, reverse=True):
-        if name_lower.endswith(ext):
-            return ImageId(stem=name[: -len(ext)], ext=name[-len(ext) :])
+    # Same extensions reading accepts, so an ID never exists for an unreadable file
+    candidates = _reader_extensions()
+    if (ext := _match_extension(name, candidates)) is not None:
+        return ImageId(stem=name[: -len(ext)], ext=name[-len(ext) :])
     # If still no match, then raise an error so we can avoid more obscure errors later in the pipeline
     raise ValueError(
         f"Image path {img_path} has an unrecognized extension "
