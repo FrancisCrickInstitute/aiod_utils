@@ -4,19 +4,23 @@ import os
 import sys
 import types
 import uuid
+from pathlib import Path
 
 import numpy as np
 import pytest
 import tifffile
+from bioio_base.exceptions import UnsupportedFileFormatError
 
 import aiod_utils.io as io_mod
 from aiod_utils.io import (
     BIOFORMATS_VERSION,
     _configure_bioformats_jvm,
-    _guess_reader,
+    dedupe_filesets,
+    fileset_entry_point,
     get_image_id,
     load_image,
     prefetch_bioformats,
+    resolve_reader,
 )
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -61,6 +65,28 @@ def block_module(monkeypatch):
 
 
 @pytest.fixture
+def without_bioformats(block_module, monkeypatch):
+    """As if the bioformats extra were not installed: importing it fails, and
+    bioio's plugin discovery doesn't list it (its reader is loaded through
+    importlib, which blocking `import` alone doesn't stop)."""
+    real_get_plugins = io_mod.get_plugins
+
+    def get_plugins(use_cache=True):
+        return {
+            ext: kept
+            for ext, plugins in real_get_plugins(use_cache=use_cache).items()
+            if (
+                kept := [
+                    p for p in plugins if p.entrypoint.name != io_mod.BIOFORMATS_PLUGIN
+                ]
+            )
+        }
+
+    monkeypatch.setattr(io_mod, "get_plugins", get_plugins)
+    block_module("bioio_bioformats")
+
+
+@pytest.fixture
 def fake_module(monkeypatch):
     """Register a fake module in sys.modules so `from <name> import Reader`
     succeeds without the real (heavy) package being installed."""
@@ -92,82 +118,242 @@ def fake_module(monkeypatch):
         ("img.nd2", "bioio_nd2"),
         ("img.czi", "bioio_czi"),
         ("img.lif", "bioio_lif"),
+        # Dots in the stem must not hide the format's own extension
+        ("data_v1.2.czi", "bioio_czi"),
+        ("data_v1.2.lif", "bioio_lif"),
     ],
 )
-def test_guess_reader_known_extensions(fname, module_name):
+def test_resolve_reader_known_extensions(fname, module_name):
     expected = importlib.import_module(module_name).Reader
-    assert _guess_reader(fname) is expected
+    assert resolve_reader(fname) is expected
 
 
-# ── long tail: no dedicated reader, falls back to bioio-bioformats ──────────
+# ── long tail: probe installed plugins over the filtered extension table ────
+
+
+def fake_reader(name, accepts=True, probes=None):
+    """Reader class whose is_supported_image answers ``accepts`` (or raises
+    it, if an exception), recording the probe in ``probes``."""
+
+    def is_supported_image(path, **kwargs):
+        if probes is not None:
+            probes.append(name)
+        if isinstance(accepts, BaseException):
+            raise accepts
+        return accepts
+
+    return type(
+        name,
+        (),
+        {"is_supported_image": staticmethod(is_supported_image)},
+    )
 
 
 @pytest.fixture
 def plugin_claims(monkeypatch):
     """Stand in for bioio's plugin discovery, which needs the real plugins
-    installed, with a fixed {extension: [plugin names]} mapping."""
+    installed, with a fixed {extension: [plugin names]} mapping. Plugins not
+    given a reader accept every file."""
 
-    def _claims(mapping):
+    def _claims(mapping, readers=None):
+        readers = readers or {}
         fake = {
             ext: [
-                types.SimpleNamespace(entrypoint=types.SimpleNamespace(name=n))
+                types.SimpleNamespace(
+                    entrypoint=types.SimpleNamespace(name=n),
+                    metadata=types.SimpleNamespace(
+                        get_reader=lambda n=n: readers.setdefault(n, fake_reader(n))
+                    ),
+                )
                 for n in names
             ]
             for ext, names in mapping.items()
         }
         monkeypatch.setattr(io_mod, "get_plugins", lambda use_cache=True: fake)
+        return readers
 
     return _claims
 
 
-def test_guess_reader_long_tail_uses_bioformats_when_it_claims_extension(
-    fake_module, fake_scyjava_config, plugin_claims, monkeypatch
+def test_resolve_reader_configures_jvm_before_bioformats_probe(
+    tmp_path, fake_scyjava_config, plugin_claims, monkeypatch
 ):
     monkeypatch.delenv("BFF_JAVA_FETCH", raising=False)
-    module = fake_module("bioio_bioformats", reader=object())
-    plugin_claims({".vsi": ["bioio-bioformats"]})
-    assert _guess_reader("img.vsi") is module.Reader
-    # The JVM starts lazily on first read, so configuring here is in time
-    assert fake_scyjava_config["constraints"] == {"fetch": "auto"}
+    config_at_probe = []
+
+    class Bioformats:
+        @staticmethod
+        def is_supported_image(path, **kwargs):
+            # Probing can start the JVM, after which scyjava ignores config
+            config_at_probe.append(dict(fake_scyjava_config))
+            return True
+
+    plugin_claims({".vsi": ["bioio-bioformats"]}, {"bioio-bioformats": Bioformats})
+    assert resolve_reader(tmp_path / "img.vsi") is Bioformats
+    assert [c.get("constraints") for c in config_at_probe] == [{"fetch": "auto"}]
 
 
-@pytest.mark.parametrize(
-    "fname",
-    [
-        "notes.json",  # claimed by nothing
-        "table.csv",  # claimed by Bio-Formats, but excluded as rarely an image
-        "dataset.xml",
-        "page.html",
-        "readme.txt",
-    ],
-)
-def test_guess_reader_declines_what_bioformats_should_not_read(
-    fname, fake_module, fake_scyjava_config, plugin_claims, recwarn
+@pytest.mark.parametrize("fname", ["table.csv", "page.html", "readme.txt"])
+def test_resolve_reader_never_probes_bioformats_for_excluded_extensions(
+    fname, tmp_path, fake_scyjava_config, plugin_claims, recwarn
 ):
-    # With a catch-all plugin pattern (as aiod_napari has), claiming these
-    # would hijack every file and fail only at read time
-    fake_module("bioio_bioformats", reader=object())
-    plugin_claims({ext: ["bioio-bioformats"] for ext in io_mod.EXCLUDED_EXTENSIONS})
-    assert _guess_reader(fname) is None
-    # Installing anything would not help, so no install hint
+    # With a catch-all plugin pattern (as aiod_napari has), probing these
+    # would start the JVM for every such file dropped
+    probes = []
+    readers = {"bioio-bioformats": fake_reader("bf", probes=probes)}
+    plugin_claims(
+        {ext: ["bioio-bioformats"] for ext in io_mod.EXCLUDED_EXTENSIONS}, readers
+    )
+    assert resolve_reader(tmp_path / fname) is None
+    assert probes == []
     assert not recwarn.list
 
 
-def test_guess_reader_leaves_other_plugins_extensions_to_bioio(
-    fake_module, fake_scyjava_config, plugin_claims
+def test_resolve_reader_keeps_other_plugins_for_excluded_extensions(
+    tmp_path, fake_scyjava_config, plugin_claims
 ):
-    # Returning None lets BioImage pick the plugin that does claim it
+    # The exclusion is about Bio-Formats, not about the extension itself
+    probes = []
+    readers = {
+        "bioio-table": fake_reader("table", probes=probes),
+        "bioio-bioformats": fake_reader("bf", probes=probes),
+    }
+    plugin_claims({".csv": ["bioio-bioformats", "bioio-table"]}, readers)
+    assert resolve_reader(tmp_path / "x.csv") is readers["bioio-table"]
+    assert probes == ["table"]
+
+
+@pytest.mark.parametrize("accepts", [True, False])
+def test_resolve_reader_probes_xml_content(
+    accepts, tmp_path, fake_scyjava_config, plugin_claims
+):
+    # .xml is the entry point of e.g. Operetta plates, but also any XML file
+    readers = {"bioio-bioformats": fake_reader("bf", accepts=accepts)}
+    plugin_claims({".xml": ["bioio-bioformats"]}, readers)
+    expected = readers["bioio-bioformats"] if accepts else None
+    assert resolve_reader(tmp_path / "Index.idx.xml") is expected
+
+
+def test_resolve_reader_respects_bioio_plugin_order(
+    tmp_path, fake_scyjava_config, plugin_claims
+):
+    # Bio-Formats claims most extensions, but last, after lightweight readers
+    probes = []
+    readers = {
+        "bioio-dv": fake_reader("dv", probes=probes),
+        "bioio-bioformats": fake_reader("bf", probes=probes),
+    }
+    plugin_claims({".dv": ["bioio-dv", "bioio-bioformats"]}, readers)
+    assert resolve_reader(tmp_path / "img.dv") is readers["bioio-dv"]
+    assert probes == ["dv"]
+
+
+def test_resolve_reader_falls_through_plugins_that_fail_to_probe(
+    tmp_path, plugin_claims, caplog
+):
+    readers = {
+        "bioio-broken": fake_reader("broken", accepts=RuntimeError("boom")),
+        "bioio-rejects": fake_reader(
+            "rejects", accepts=UnsupportedFileFormatError("r", "p")
+        ),
+        "bioio-good": fake_reader("good"),
+    }
+    plugin_claims({".dv": list(readers)}, readers)
+    assert resolve_reader(tmp_path / "img.dv") is readers["bioio-good"]
+    assert "boom" in caplog.text
+
+
+def test_resolve_reader_unknown_extension_is_silent_without_bioformats(
+    without_bioformats, recwarn
+):
+    # The install hint belongs where a load fails, not in detection, which
+    # napari runs for every file dropped
+    assert resolve_reader("notes.json") is None
+    assert not recwarn.list
+
+
+# ── load_image: never falls back to bioio's unfiltered detection ─────────────
+
+
+@pytest.fixture
+def no_bioio_detection(monkeypatch):
+    def fail(*args, **kwargs):
+        raise AssertionError("bioio's own plugin detection was used")
+
+    monkeypatch.setattr(io_mod.BioImage, "determine_plugin", staticmethod(fail))
+
+
+def test_load_image_unsupported_hints_at_bioformats_when_missing(
+    tmp_path, without_bioformats, no_bioio_detection
+):
+    fpath = tmp_path / "slide.vsi"
+    fpath.write_bytes(b"")
+    with pytest.raises(UnsupportedFileFormatError, match="bioformats2raw"):
+        load_image(fpath)
+
+
+def test_load_image_unsupported_without_hint_when_bioformats_installed(
+    tmp_path, fake_module, plugin_claims, no_bioio_detection
+):
     fake_module("bioio_bioformats", reader=object())
-    plugin_claims({".dv": ["bioio-dv"]})
-    assert _guess_reader("img.dv") is None
+    plugin_claims({".csv": ["bioio-bioformats"]})
+    fpath = tmp_path / "table.csv"
+    fpath.write_text("a,b\n")
+    with pytest.raises(UnsupportedFileFormatError) as exc_info:
+        load_image(fpath)
+    assert "bioformats" not in str(exc_info.value)
 
 
-def test_guess_reader_long_tail_warns_without_bioformats(block_module):
-    block_module("bioio_bioformats")
-    with pytest.warns(UserWarning, match="bioformats2raw") as record:
-        result = _guess_reader("img.vsi")
-    assert result is None
-    assert "aiod_utils[bioformats]" in str(record[0].message)
+@pytest.fixture
+def staged_symlink(tmp_path):
+    """A file staged alone as a symlink in a work dir, as Segment-Flow does."""
+    real = tmp_path / "data" / "slide.vsi"
+    real.parent.mkdir()
+    real.write_bytes(b"")
+    staged = tmp_path / "work" / "slide.vsi"
+    staged.parent.mkdir()
+    staged.symlink_to(real)
+    return staged, real
+
+
+def test_load_image_gives_bioformats_the_symlink_target(
+    staged_symlink, fake_module, fake_scyjava_config, plugin_claims, monkeypatch
+):
+    # Bio-Formats finds a fileset's other files next to the path it is given,
+    # so its probe rejects a companion staged alone unless given the target
+    probed, opened = [], []
+
+    class Bioformats:
+        @staticmethod
+        def is_supported_image(path, **kwargs):
+            probed.append(Path(path))
+            return True
+
+    # A subclass, as any wrapper of the real reader would be
+    class WrappedBioformats(Bioformats):
+        pass
+
+    fake_module("bioio_bioformats", reader=Bioformats)
+    plugin_claims(
+        {".vsi": ["bioio-bioformats"]}, {"bioio-bioformats": WrappedBioformats}
+    )
+    monkeypatch.setattr(io_mod, "BioImage", lambda path, reader: opened.append(path))
+    staged, real = staged_symlink
+    load_image(staged)
+    assert probed == opened == [real.resolve()]
+
+
+def test_load_image_gives_other_readers_the_path_as_given(
+    staged_symlink, fake_module, plugin_claims, monkeypatch
+):
+    # Only Bio-Formats needs the target; with it loaded, others are unaffected
+    fake_module("bioio_bioformats", reader=fake_reader("bf"))
+    plugin_claims({".vsi": ["bioio-other"]})
+    opened = []
+    monkeypatch.setattr(io_mod, "BioImage", lambda path, reader: opened.append(path))
+    staged, _ = staged_symlink
+    load_image(staged)
+    assert opened == [staged]
 
 
 # ── TIFFs: routed by content, not just extension ────────────────────────────
@@ -195,11 +381,13 @@ def write_binary_only_fileset(
             f'<BinaryOnly MetadataFile="{companion_name}" UUID="{companion_uuid}" />'
             "</OME>"
         )
+        # One IFD per Z plane, as the companion's TiffData declares
         tifffile.imwrite(
             member,
             np.full(PLANE_SHAPE, c + 1, dtype=np.uint16),
             description=pointer,
             metadata=None,
+            photometric="minisblack",
         )
         members.append(member)
         channels.append(f'<Channel ID="Channel:0:{c}" SamplesPerPixel="1" />')
@@ -224,15 +412,30 @@ def write_binary_only_fileset(
     return members, companion
 
 
-def test_guess_reader_plain_tiff_uses_tifffile(tmp_path):
+def test_binary_only_fileset_members_have_one_ifd_per_plane(tmp_path):
+    members, _ = write_binary_only_fileset(tmp_path)
+    with tifffile.TiffFile(members[0]) as tif:
+        assert len(tif.pages) == PLANE_SHAPE[0]
+
+
+def test_resolve_reader_plain_tiff_uses_tifffile_without_ome_parse(
+    tmp_path, monkeypatch
+):
+    from bioio_ome_tiff import Reader as OMETiffReader
     from bioio_tifffile import Reader as TiffReader
 
+    def fail(*args, **kwargs):
+        raise AssertionError("plain TIFF was parsed as OME")
+
+    monkeypatch.setattr(OMETiffReader, "is_supported_image", staticmethod(fail))
     fpath = tmp_path / "plain.tif"
-    tifffile.imwrite(fpath, np.zeros(PLANE_SHAPE, dtype=np.uint8))
-    assert _guess_reader(fpath) is TiffReader
+    tifffile.imwrite(
+        fpath, np.zeros(PLANE_SHAPE, dtype=np.uint8), photometric="minisblack"
+    )
+    assert resolve_reader(fpath) is TiffReader
 
 
-def test_guess_reader_ome_tiff_without_ome_in_name_keeps_its_metadata(tmp_path):
+def test_resolve_reader_ome_tiff_without_ome_in_name_keeps_its_metadata(tmp_path):
     from bioio_ome_tiff import Reader as OMETiffReader
 
     fpath = tmp_path / "embedded.tif"
@@ -242,30 +445,67 @@ def test_guess_reader_ome_tiff_without_ome_in_name_keeps_its_metadata(tmp_path):
         ome=True,
         metadata={"axes": "ZYX", "PhysicalSizeX": 0.5, "PhysicalSizeY": 0.5},
     )
-    assert _guess_reader(fpath) is OMETiffReader
+    assert resolve_reader(fpath) is OMETiffReader
 
 
-def test_guess_reader_binary_only_member_reads_the_fileset_via_bioformats(
+def test_resolve_reader_invalid_ome_metadata_warns(tmp_path):
+    from bioio_tifffile import Reader as TiffReader
+
+    fpath = tmp_path / "invalid.ome.tif"
+    tifffile.imwrite(
+        fpath,
+        np.zeros(PLANE_SHAPE, dtype=np.uint8),
+        photometric="minisblack",
+        description=f'<OME xmlns="{OME_NS}"><Image ID="bad"><Pixels/></Image></OME>',
+        metadata=None,
+    )
+    with pytest.warns(UserWarning, match="could not validate"):
+        assert resolve_reader(fpath) is TiffReader
+
+
+def test_resolve_reader_malformed_tiff_defers_error_to_load(tmp_path):
+    from bioio_tifffile import Reader as TiffReader
+
+    # Truncated BigTIFF header: tifffile raises struct.error, not TiffFileError
+    fpath = tmp_path / "x.tif"
+    fpath.write_bytes(b"II+\x00\x08\x00\x00\x00" + b"\x00" * 4)
+    assert resolve_reader(fpath) is TiffReader
+
+
+def test_resolve_reader_binary_only_member_reads_the_fileset_via_bioformats(
     tmp_path, fake_module, fake_scyjava_config
 ):
     module = fake_module("bioio_bioformats", reader=object())
     members, _ = write_binary_only_fileset(tmp_path)
-    assert _guess_reader(members[0]) is module.Reader
+    assert resolve_reader(members[0]) is module.Reader
 
 
-def test_guess_reader_binary_only_member_without_bioformats_warns(
-    tmp_path, block_module
+def test_resolve_reader_binary_only_member_staged_as_symlink_finds_companion(
+    tmp_path, fake_module, fake_scyjava_config
+):
+    # Segment-Flow stages each image alone as a symlink in a work dir
+    module = fake_module("bioio_bioformats", reader=object())
+    data, work = tmp_path / "data", tmp_path / "work"
+    data.mkdir()
+    work.mkdir()
+    members, _ = write_binary_only_fileset(data)
+    staged = work / members[0].name
+    staged.symlink_to(members[0])
+    assert resolve_reader(staged) is module.Reader
+
+
+def test_resolve_reader_binary_only_member_without_bioformats_warns(
+    tmp_path, without_bioformats
 ):
     from bioio_tifffile import Reader as TiffReader
 
-    block_module("bioio_bioformats")
     members, companion = write_binary_only_fileset(tmp_path)
     with pytest.warns(UserWarning, match=companion.name) as record:
-        assert _guess_reader(members[0]) is TiffReader
+        assert resolve_reader(members[0]) is TiffReader
     assert "aiod_utils[bioformats]" in str(record[0].message)
 
 
-def test_guess_reader_binary_only_member_with_missing_companion_warns(
+def test_resolve_reader_binary_only_member_with_missing_companion_warns(
     tmp_path, fake_module, fake_scyjava_config
 ):
     from bioio_tifffile import Reader as TiffReader
@@ -275,14 +515,96 @@ def test_guess_reader_binary_only_member_with_missing_companion_warns(
     members, companion = write_binary_only_fileset(tmp_path)
     companion.unlink()
     with pytest.warns(UserWarning, match="not found"):
-        assert _guess_reader(members[0]) is TiffReader
+        assert resolve_reader(members[0]) is TiffReader
 
 
-def test_get_image_id_rejects_extensions_reading_declines(plugin_claims):
-    plugin_claims({".csv": ["bioio-bioformats"], ".vsi": ["bioio-bioformats"]})
+def test_resolve_reader_binary_only_pointer_without_companion_name_warns(
+    tmp_path, fake_module, fake_scyjava_config
+):
+    from bioio_tifffile import Reader as TiffReader
+
+    fake_module("bioio_bioformats", reader=object())
+    fpath = tmp_path / "member.tif"
+    tifffile.imwrite(
+        fpath,
+        np.zeros(PLANE_SHAPE, dtype=np.uint8),
+        photometric="minisblack",
+        description=f'<OME xmlns="{OME_NS}"><BinaryOnly UUID="urn:uuid:1"/></OME>',
+        metadata=None,
+    )
+    with pytest.warns(UserWarning, match="does not name the companion"):
+        assert resolve_reader(fpath) is TiffReader
+
+
+# ── filesets: one entry point per image ─────────────────────────────────────
+
+
+def test_fileset_entry_point_of_member_is_its_companion(tmp_path):
+    members, companion = write_binary_only_fileset(tmp_path)
+    assert fileset_entry_point(members[1]) == companion
+    assert fileset_entry_point(companion) == companion
+
+
+def test_fileset_entry_point_keeps_member_without_companion(tmp_path):
+    # Nothing else could read the fileset, so the member is all there is
+    members, companion = write_binary_only_fileset(tmp_path)
+    companion.unlink()
+    assert fileset_entry_point(members[0]) == members[0]
+
+
+def test_dedupe_filesets_collapses_a_fileset_folder(tmp_path):
+    members, companion = write_binary_only_fileset(tmp_path, n_channels=3)
+    plain = tmp_path / "plain.tif"
+    tifffile.imwrite(
+        plain, np.zeros(PLANE_SHAPE, dtype=np.uint8), photometric="minisblack"
+    )
+    other = tmp_path / "other.png"
+    assert dedupe_filesets([*members, plain, companion, other]) == [
+        companion,
+        plain,
+        other,
+    ]
+
+
+def test_dedupe_filesets_matches_staged_member_to_listed_companion(tmp_path):
+    data, work = tmp_path / "data", tmp_path / "work"
+    data.mkdir()
+    work.mkdir()
+    members, companion = write_binary_only_fileset(data)
+    staged = work / members[0].name
+    staged.symlink_to(members[0])
+    assert dedupe_filesets([companion, staged]) == [companion]
+
+
+# ── get_image_id agrees with the reader table ───────────────────────────────
+
+
+def test_get_image_id_follows_excluded_extensions(plugin_claims):
+    plugin_claims(
+        {
+            ".csv": ["bioio-bioformats"],
+            ".xml": ["bioio-bioformats"],
+            ".vsi": ["bioio-bioformats"],
+        }
+    )
     assert get_image_id("slide.vsi").value == "slide_vsi"
+    # Probed by content, so it may be an image
+    assert get_image_id("Index.idx.xml").value == "Index.idx_xml"
     with pytest.raises(ValueError, match="unrecognized extension"):
         get_image_id("table.csv")
+
+
+def test_get_image_id_keeps_excluded_extension_other_plugins_claim(plugin_claims):
+    plugin_claims({".csv": ["bioio-bioformats", "bioio-table"]})
+    assert get_image_id("table.csv").value == "table_csv"
+
+
+def test_get_image_id_companion_without_bioformats(plugin_claims):
+    # A fileset is keyed by its companion wherever its ID is derived, even in
+    # an env that can't read it
+    plugin_claims({".tiff": ["bioio-tifffile"]})
+    image_id = get_image_id("data.companion.ome")
+    assert (image_id.stem, image_id.value) == ("data", "data_companion_ome")
 
 
 # ── Bio-Formats version pin and JVM configuration ───────────────────────────
@@ -349,7 +671,14 @@ def test_binary_only_fileset_reads_the_same_from_any_entry_point(tmp_path):
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     members, companion = write_binary_only_fileset(data_dir)
-    for entry_point in [*members, companion]:
+    # Segment-Flow stages each entry point alone as a symlink in a work dir
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    staged = []
+    for entry_point in [members[0], companion]:
+        (link := work_dir / entry_point.name).symlink_to(entry_point)
+        staged.append(link)
+    for entry_point in [*members, companion, *staged]:
         img = load_image(entry_point)
         assert len(members) == img.dims.C, entry_point.name
         assert tuple(img.physical_pixel_sizes) == (2.0, 0.5, 0.5), entry_point.name
