@@ -552,6 +552,55 @@ def test_fileset_entry_point_keeps_member_without_companion(tmp_path):
     assert fileset_entry_point(members[0]) == members[0]
 
 
+def write_multi_file_ome_tiff(directory, n_channels=2, image_name="multi"):
+    """
+    Multi-file OME-TIFF without a companion: one file per channel, each
+    embedding the full OME-XML, whose TiffData names every file of the set.
+    """
+    uuids = [f"urn:uuid:{uuid.uuid4()}" for _ in range(n_channels)]
+    files = [directory / f"set_C{c}.ome.tif" for c in range(n_channels)]
+    tiff_data = "".join(
+        f'<TiffData FirstC="{c}" FirstZ="0" FirstT="0" IFD="0" '
+        f'PlaneCount="{PLANE_SHAPE[0]}">'
+        f'<UUID FileName="{f.name}">{uuids[c]}</UUID></TiffData>'
+        for c, f in enumerate(files)
+    )
+    channels = "".join(
+        f'<Channel ID="Channel:0:{c}" SamplesPerPixel="1"/>' for c in range(n_channels)
+    )
+    for c, f in enumerate(files):
+        omexml = (
+            f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<OME xmlns="{OME_NS}" UUID="{uuids[c]}">'
+            f'<Image ID="Image:0" Name="{image_name}">'
+            '<Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint16" '
+            f'SizeX="{PLANE_SHAPE[2]}" SizeY="{PLANE_SHAPE[1]}" '
+            f'SizeZ="{PLANE_SHAPE[0]}" SizeC="{n_channels}" SizeT="1">'
+            f"{channels}{tiff_data}</Pixels></Image></OME>"
+        )
+        tifffile.imwrite(
+            f,
+            np.full(PLANE_SHAPE, c + 1, dtype=np.uint16),
+            description=omexml,
+            metadata=None,
+            photometric="minisblack",
+        )
+    return files
+
+
+def test_fileset_entry_point_of_multi_file_ome_tiff_is_its_first_file(tmp_path):
+    files = write_multi_file_ome_tiff(tmp_path, n_channels=3)
+    assert {fileset_entry_point(f) for f in files} == {files[0]}
+
+
+def test_multi_file_ome_tiff_reads_whole_set_from_any_file(tmp_path):
+    # So its files need not go to Bio-Formats, unlike binary-only members
+    files = write_multi_file_ome_tiff(tmp_path)
+    for f in files:
+        img = load_image(f)
+        assert [int(img.get_image_data("ZYX", C=c).max()) for c in range(2)] == [1, 2]
+
+
 def test_dedupe_filesets_collapses_a_fileset_folder(tmp_path):
     members, companion = write_binary_only_fileset(tmp_path, n_channels=3)
     plain = tmp_path / "plain.tif"

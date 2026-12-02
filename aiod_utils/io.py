@@ -174,6 +174,32 @@ class _TiffInfo(NamedTuple):
     binary_only: bool
     # Companion of a binary-only member, relative to the member's directory
     metadata_file: str | None = None
+    # Files a multi-file OME-TIFF's metadata spreads its planes over, relative
+    # to this file's directory (may include this file itself)
+    files: tuple[str, ...] = ()
+
+
+def _local_tag(elem: ET.Element) -> str:
+    return elem.tag.rpartition("}")[2]
+
+
+def _ome_files(root: ET.Element) -> tuple[str, ...]:
+    """Files named by an OME document's TiffData, in document order."""
+    names = (
+        elem.get("FileName")
+        for elem in root.iter()
+        if _local_tag(elem) == "UUID" and elem.get("FileName")
+    )
+    return tuple(dict.fromkeys(names))
+
+
+def _stat_key(fpath: Path) -> tuple[str, int, int] | None:
+    """Cache key that changes whenever the file does, or None if it's missing."""
+    try:
+        stat = fpath.stat()
+    except OSError:
+        return None
+    return str(fpath), stat.st_mtime_ns, stat.st_size
 
 
 def _inspect_tiff(fpath: Path) -> _TiffInfo | None:
@@ -184,8 +210,20 @@ def _inspect_tiff(fpath: Path) -> _TiffInfo | None:
     Binary-only OME-TIFF members embed just a pointer to a companion file,
     which holds the scale and the layout of the whole fileset (e.g. one file
     per channel).
+
+    Cached, as get_image_id calls this for every TIFF and napari calls that
+    per path repeatedly.
     """
+    if (key := _stat_key(fpath)) is None:
+        return None
+    return _inspect_tiff_at(key)
+
+
+@functools.lru_cache(maxsize=4096)
+def _inspect_tiff_at(key: tuple[str, int, int]) -> _TiffInfo | None:
     import tifffile
+
+    fpath = Path(key[0])
 
     try:
         with tifffile.TiffFile(fpath) as tif:
@@ -202,26 +240,38 @@ def _inspect_tiff(fpath: Path) -> _TiffInfo | None:
     except ET.ParseError:
         return _TiffInfo(is_ome=True, binary_only=False)
     for elem in root:
-        if elem.tag.rpartition("}")[2] == "BinaryOnly":
+        if _local_tag(elem) == "BinaryOnly":
             return _TiffInfo(
                 is_ome=True,
                 binary_only=True,
                 metadata_file=elem.get("MetadataFile") or None,
             )
-    return _TiffInfo(is_ome=True, binary_only=False)
+    return _TiffInfo(is_ome=True, binary_only=False, files=_ome_files(root))
 
 
-def _companion_path(fpath: Path, metadata_file: str) -> Path:
+def _sibling_path(fpath: Path, name: str) -> Path:
     """
-    The spec makes MetadataFile relative to the member file. Prefer the path
-    as given, so it compares equal to the same companion listed directly, but
-    fall back to the symlink's target dir: Segment-Flow stages each image alone
-    as a symlink in a work dir.
+    A file an OME-TIFF names (its companion, or another file of its set),
+    which the spec makes relative to the naming file. Prefer the path as
+    given, so it compares equal to the same file listed directly, but fall
+    back to the symlink's target dir: Segment-Flow stages each image alone as
+    a symlink in a work dir.
     """
-    companion = fpath.parent / metadata_file
-    if companion.is_file() or not fpath.is_symlink():
-        return companion
-    return fpath.resolve().parent / metadata_file
+    sibling = fpath.parent / name
+    if sibling.is_file() or not fpath.is_symlink():
+        return sibling
+    return fpath.resolve().parent / name
+
+
+def _binary_only_companion(fpath: Path) -> Path | None:
+    """The existing companion of a binary-only OME-TIFF member, if it is one."""
+    if not fpath.name.lower().endswith((".tif", ".tiff")):
+        return None
+    info = _inspect_tiff(fpath)
+    if info is None or not info.binary_only or info.metadata_file is None:
+        return None
+    companion = _sibling_path(fpath, info.metadata_file)
+    return companion if companion.is_file() else None
 
 
 def _resolve_binary_only_reader(fpath: Path, metadata_file: str | None) -> type[Reader]:
@@ -238,7 +288,7 @@ def _resolve_binary_only_reader(fpath: Path, metadata_file: str | None) -> type[
             stacklevel=4,
         )
         return TiffReader
-    companion = _companion_path(fpath, metadata_file)
+    companion = _sibling_path(fpath, metadata_file)
     message = (
         f"{fpath.name} is a binary-only OME-TIFF: its scale and the rest of "
         f"its fileset (e.g. other channels) are described in {companion.name}"
@@ -370,19 +420,24 @@ def fileset_entry_point(img_path: PathLike) -> Path:
     """
     The file that stands for the whole image ``img_path`` belongs to.
 
-    A binary-only OME-TIFF member reads as its entire fileset, so the
-    fileset's companion is used as its identity; anything else is its own
-    entry point. Callers taking a batch of paths (e.g. a folder) should
-    canonicalise with this, or dedupe_filesets, before deriving image IDs.
+    Any file of a multi-file OME-TIFF reads as the whole set, so one file
+    stands for it: a binary-only member's companion, or else the first file
+    the set's metadata lists, which every file of the set lists the same.
+    Anything else is its own entry point. Callers taking a batch of paths
+    (e.g. a folder) should canonicalise with this, or dedupe_filesets, before
+    deriving image IDs.
     """
     img_path = Path(img_path)
+    if (companion := _binary_only_companion(img_path)) is not None:
+        return companion
     if not img_path.name.lower().endswith((".tif", ".tiff")):
         return img_path
     info = _inspect_tiff(img_path)
-    if info is None or not info.binary_only or info.metadata_file is None:
-        return img_path
-    companion = _companion_path(img_path, info.metadata_file)
-    return companion if companion.is_file() else img_path
+    if info is not None and not info.binary_only and len(info.files) > 1:
+        first = _sibling_path(img_path, info.files[0])
+        if first.is_file():
+            return first
+    return img_path
 
 
 def dedupe_filesets(img_paths: Iterable[PathLike]) -> list[Path]:
