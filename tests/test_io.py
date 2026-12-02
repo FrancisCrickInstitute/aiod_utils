@@ -588,6 +588,13 @@ def write_multi_file_ome_tiff(directory, n_channels=2, image_name="multi"):
     return files
 
 
+def write_tiff(path):
+    tifffile.imwrite(
+        path, np.zeros(PLANE_SHAPE, dtype=np.uint8), photometric="minisblack"
+    )
+    return path
+
+
 def test_fileset_entry_point_of_multi_file_ome_tiff_is_its_first_file(tmp_path):
     files = write_multi_file_ome_tiff(tmp_path, n_channels=3)
     assert {fileset_entry_point(f) for f in files} == {files[0]}
@@ -625,7 +632,7 @@ def test_dedupe_filesets_matches_staged_member_to_listed_companion(tmp_path):
     assert dedupe_filesets([companion, staged]) == [companion]
 
 
-# ── get_image_id agrees with the reader table ───────────────────────────────
+# ── get_image_id: one ID per dataset, whichever file is given ───────────────
 
 
 def test_get_image_id_follows_excluded_extensions(plugin_claims):
@@ -638,7 +645,7 @@ def test_get_image_id_follows_excluded_extensions(plugin_claims):
     )
     assert get_image_id("slide.vsi").value == "slide_vsi"
     # Probed by content, so it may be an image
-    assert get_image_id("Index.idx.xml").value == "Index.idx_xml"
+    assert get_image_id("Prairie_001.xml").value == "Prairie_001_xml"
     with pytest.raises(ValueError, match="unrecognized extension"):
         get_image_id("table.csv")
 
@@ -648,12 +655,90 @@ def test_get_image_id_keeps_excluded_extension_other_plugins_claim(plugin_claims
     assert get_image_id("table.csv").value == "table_csv"
 
 
-def test_get_image_id_companion_without_bioformats(plugin_claims):
-    # A fileset is keyed by its companion wherever its ID is derived, even in
-    # an env that can't read it
-    plugin_claims({".tiff": ["bioio-tifffile"]})
-    image_id = get_image_id("data.companion.ome")
-    assert (image_id.stem, image_id.value) == ("data", "data_companion_ome")
+def test_get_image_id_of_fileset_is_the_same_from_every_file(tmp_path):
+    members, companion = write_binary_only_fileset(tmp_path)
+    ids = {get_image_id(p).value for p in [*members, companion]}
+    assert ids == {"Position 1_companion_ome"}
+
+
+def test_get_image_id_tells_apart_filesets_sharing_a_companion_name(tmp_path):
+    # Leica/Viventis name every position's companion ome-tiff.companion.ome
+    ids = []
+    for position in ["Position 1", "Position 2"]:
+        folder = tmp_path / position
+        folder.mkdir()
+        _, companion = write_binary_only_fileset(
+            folder, companion_name="ome-tiff.companion.ome"
+        )
+        companion.write_text(companion.read_text().replace("Position 1", position))
+        ids.append(get_image_id(companion).value)
+    assert ids == ["Position 1_companion_ome", "Position 2_companion_ome"]
+
+
+def test_get_image_id_of_unnamed_fileset_falls_back_to_its_folder(tmp_path):
+    folder = tmp_path / "Run 3"
+    folder.mkdir()
+    members, companion = write_binary_only_fileset(folder)
+    companion.write_text(companion.read_text().replace(' Name="Position 1"', ""))
+    assert get_image_id(members[0]).value == "Run 3_companion_ome"
+
+
+def test_get_image_id_of_plate_is_the_plate_name(tmp_path):
+    # A plate's Images name single fields (e.g. "Well A01, Field #00")
+    members, companion = write_binary_only_fileset(tmp_path)
+    companion.write_text(
+        companion.read_text().replace(
+            "<Image ", '<Plate ID="Plate:0" Name="Plate 7" /><Image '
+        )
+    )
+    assert {get_image_id(p).value for p in [*members, companion]} == {
+        "Plate 7_companion_ome"
+    }
+
+
+def test_get_image_id_of_unnamed_plate_falls_back_to_its_image_name(tmp_path):
+    members, companion = write_binary_only_fileset(tmp_path)
+    companion.write_text(
+        companion.read_text().replace("<Image ", '<Plate ID="Plate:0" /><Image ')
+    )
+    assert get_image_id(companion).value == "Position 1_companion_ome"
+
+
+def test_get_image_id_parses_companion_with_bom(tmp_path):
+    # As the real Leica/Viventis exports are written
+    members, companion = write_binary_only_fileset(tmp_path)
+    companion.write_bytes(b"\xef\xbb\xbf" + companion.read_bytes())
+    assert get_image_id(members[0]).stem == "Position 1"
+
+
+def test_get_image_id_makes_metadata_names_safe_for_file_names(tmp_path):
+    members, companion = write_binary_only_fileset(tmp_path)
+    companion.write_text(companion.read_text().replace("Position 1", "Well A1: 1/2"))
+    assert get_image_id(companion).stem == "Well A1_ 1_2"
+
+
+def test_get_image_id_of_fixed_name_entry_point_is_its_folder(plugin_claims):
+    plugin_claims({".xml": ["bioio-bioformats"]})
+    assert get_image_id("/plates/Plate 7/Index.idx.xml").value == "Plate 7_xml"
+    assert get_image_id("/run/MeasurementResult.xml").value == "run_xml"
+
+
+def test_get_image_id_of_single_files_is_unchanged(tmp_path):
+    ome = tmp_path / "cells.ome.tif"
+    tifffile.imwrite(ome, np.zeros((4, 4), np.uint8), ome=True)
+    assert get_image_id(ome).value == "cells_ome_tif"
+    assert get_image_id(write_tiff(tmp_path / "plain.tif")).value == "plain_tif"
+    # Mask names are predicted for paths that need not exist
+    assert get_image_id("/nowhere/cells.tif").value == "cells_tif"
+
+
+def test_jpeg_gets_an_id_like_jpg(tmp_path):
+    assert [get_image_id(p).value for p in ["a.jpeg", "b.jpg"]] == ["a_jpeg", "b_jpg"]
+
+
+def test_get_image_id_of_multi_file_ome_tiff_is_the_same_from_every_file(tmp_path):
+    files = write_multi_file_ome_tiff(tmp_path, image_name="tile scan")
+    assert {get_image_id(f).value for f in files} == {"tile scan_ome_tif"}
 
 
 # ── Bio-Formats version pin and JVM configuration ───────────────────────────

@@ -96,7 +96,25 @@ _EXTRA_EXTENSIONS = {
     # Bio-Formats only lists .ome, which would leave ".companion" in the stem,
     # and listing it here gives companions an ID even without the extra
     ".companion.ome": (BIOFORMATS_PLUGIN,),
+    # bioio-imageio only lists .jpg, though its probe reads .jpeg too
+    ".jpeg": ("bioio-imageio",),
 }
+
+COMPANION_EXT = ".companion.ome"
+# Entry points whose file name is fixed by their format, so it says nothing
+# about the dataset; the folder holding it names the dataset instead
+_FIXED_NAME_ENTRY_POINTS = frozenset(
+    {
+        "index.idx.xml",  # Operetta / Harmony
+        "index.ref.xml",
+        "index.xml",
+        "measurementresult.xml",  # CellVoyager
+        "measurementresult.ome.xml",
+    }
+)
+# Not valid in file names on every OS a mask can be written on (napari runs
+# on Windows too), and metadata-derived names are free text
+_UNSAFE_NAME_CHARS = str.maketrans(dict.fromkeys('<>:"/\\|?*', "_"))
 
 log = logging.getLogger(__name__)
 
@@ -177,10 +195,28 @@ class _TiffInfo(NamedTuple):
     # Files a multi-file OME-TIFF's metadata spreads its planes over, relative
     # to this file's directory (may include this file itself)
     files: tuple[str, ...] = ()
+    # Name of the dataset per its metadata (see _ome_name), "" if unnamed
+    name: str = ""
 
 
+# Finding an entry point and its name only needs a few attributes, so these
+# read them with ElementTree. ome_types (what bioio-ome-tiff parses with) is
+# overkill here: it is ~25x slower on a large plate companion, and only works
+# on vendor exports (e.g. Leica/Viventis) with schema validation turned off
 def _local_tag(elem: ET.Element) -> str:
     return elem.tag.rpartition("}")[2]
+
+
+def _ome_name(root: ET.Element) -> str:
+    """
+    What an OME document calls its dataset: the first named Plate, else the
+    first named Image (a plate's Images name single fields), else "".
+    """
+    for tag in ("Plate", "Image"):
+        for elem in root:
+            if _local_tag(elem) == tag and (name := elem.get("Name")):
+                return name
+    return ""
 
 
 def _ome_files(root: ET.Element) -> tuple[str, ...]:
@@ -246,7 +282,34 @@ def _inspect_tiff_at(key: tuple[str, int, int]) -> _TiffInfo | None:
                 binary_only=True,
                 metadata_file=elem.get("MetadataFile") or None,
             )
-    return _TiffInfo(is_ome=True, binary_only=False, files=_ome_files(root))
+    return _TiffInfo(
+        is_ome=True, binary_only=False, files=_ome_files(root), name=_ome_name(root)
+    )
+
+
+class _CompanionInfo(NamedTuple):
+    # See _ome_name
+    name: str
+    # Relative to the companion's directory
+    files: tuple[str, ...]
+
+
+def _read_companion(fpath: Path) -> _CompanionInfo | None:
+    """What an OME companion file describes, or None if it can't be parsed."""
+    if (key := _stat_key(fpath)) is None:
+        return None
+    return _read_companion_at(key)
+
+
+@functools.lru_cache(maxsize=1024)
+def _read_companion_at(key: tuple[str, int, int]) -> _CompanionInfo | None:
+    try:
+        # Parsing bytes lets ElementTree honour a BOM, which vendor exports
+        # (e.g. Leica/Viventis) start with
+        root = ET.fromstring(Path(key[0]).read_bytes())
+    except (OSError, ET.ParseError):
+        return None
+    return _CompanionInfo(name=_ome_name(root), files=_ome_files(root))
 
 
 def _sibling_path(fpath: Path, name: str) -> Path:
@@ -488,9 +551,15 @@ def get_image_id(img_path: str | Path) -> ImageId:
 
     Centralised function here gives a better source of truth across e.g. Napari & Nextflow
     for expected filenames
+
+    A multi-file dataset gets the same ID from whichever of its files is given
+    (see fileset_entry_point), named by its metadata or its folder rather than
+    by an entry point whose name is fixed by the format. Every other file is
+    named by its own file name.
     """
-    name = Path(img_path).name
-    if not Path(img_path).suffix:
+    entry = fileset_entry_point(img_path)
+    name = entry.name
+    if not entry.suffix:
         raise ValueError(
             f"Image path {img_path} has no extension, which is not supported!"
         )
@@ -498,13 +567,38 @@ def get_image_id(img_path: str | Path) -> ImageId:
     # file it would not even try to read
     table = _reader_table()
     if (ext := _match_extension(name, table.longest_first)) is not None:
-        return ImageId(stem=name[: -len(ext)], ext=name[-len(ext) :])
+        stem = _dataset_name(entry, ext) or name[: -len(ext)]
+        return ImageId(stem=stem, ext=name[-len(ext) :])
     # If still no match, then raise an error so we can avoid more obscure errors later in the pipeline
     raise ValueError(
         f"Image path {img_path} has an unrecognized extension "
         f"'{Path(img_path).suffix}' - no installed bioio reader supports it. "
         f"Accepted extensions: {sorted(table.by_ext)}"
     )
+
+
+def _dataset_name(entry: Path, ext: str) -> str | None:
+    """
+    Name of the dataset a multi-file entry point opens: its metadata's name
+    (see _ome_name), else its folder. Its own file name often doesn't identify
+    it: Leica/Viventis name every companion "ome-tiff.companion.ome", and
+    Operetta every plate "Index.idx.xml".
+    """
+    if ext == COMPANION_EXT:
+        info = _read_companion(entry)
+    elif entry.name.lower().endswith((".tif", ".tiff")):
+        info = _inspect_tiff(entry)
+        if info is None or len(info.files) < 2:
+            # A single file, named by its own file name
+            return None
+    elif entry.name.lower() in _FIXED_NAME_ENTRY_POINTS:
+        info = None
+    else:
+        return None
+    if info is not None and info.name:
+        return info.name.translate(_UNSAFE_NAME_CHARS)
+    # Resolved, as a staged symlink's own folder is a Nextflow work dir
+    return entry.resolve().parent.name or None
 
 
 def validate_image_ids(img_paths: Sequence[PathLike]) -> list[ImageId]:
