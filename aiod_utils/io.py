@@ -904,11 +904,11 @@ def load_image(
         raise UnsupportedFileFormatError(
             "aiod_utils", str(fpath), msg_extra=_missing_reader_hint()
         )
-    read_path = fpath
-    if _is_bioformats(reader):
-        read_path = _bioformats_path(fpath)
+    # Multi-file formats find their other files next to the path they are
+    # given, which a symlink staged alone (as in a Nextflow work dir) hides
+    read_path = fpath.resolve()
     n_series = 1
-    if fpath.is_dir() and (series := _bioformats2raw_series(fpath)):
+    if fpath.is_dir() and (series := _bioformats2raw_series(read_path)):
         # The root stays the entry point (and so the ID); only the read moves
         read_path, n_series = series[0], len(series)
     try:
@@ -929,7 +929,7 @@ def load_image(
             stacklevel=2,
         )
         try:
-            img = BioImage(_bioformats_path(fpath), reader=fallback)
+            img = BioImage(read_path, reader=fallback)
             n_scenes = len(img.scenes)
         except Exception as bf_error:  # noqa: BLE001
             e.add_note(f"Bio-Formats could not read it either: {bf_error}")

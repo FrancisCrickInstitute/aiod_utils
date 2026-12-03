@@ -354,11 +354,9 @@ def test_load_image_gives_bioformats_the_symlink_target(
     assert probed == opened == [real.resolve()]
 
 
-def test_load_image_gives_other_readers_the_path_as_given(
-    staged_symlink, fake_module, plugin_claims, monkeypatch
+def test_load_image_gives_other_readers_the_symlink_target(
+    staged_symlink, plugin_claims, monkeypatch
 ):
-    # Only Bio-Formats needs the target; with it loaded, others are unaffected
-    fake_module("bioio_bioformats", reader=fake_reader("bf"))
     plugin_claims({".vsi": ["bioio-other"]})
     opened = []
     monkeypatch.setattr(
@@ -366,9 +364,9 @@ def test_load_image_gives_other_readers_the_path_as_given(
         "BioImage",
         lambda path, reader: opened.append(path) or types.SimpleNamespace(scenes=()),
     )
-    staged, _ = staged_symlink
+    staged, real = staged_symlink
     load_image(staged)
-    assert opened == [staged]
+    assert opened == [real.resolve()]
 
 
 # ── dedicated readers first, Bio-Formats as the fallback ────────────────────
@@ -695,6 +693,18 @@ def test_multi_file_ome_tiff_reads_whole_set_from_any_file(tmp_path):
     for f in files:
         img = load_image(f)
         assert [int(img.get_image_data("ZYX", C=c).max()) for c in range(2)] == [1, 2]
+
+
+def test_multi_file_ome_tiff_staged_as_symlink_reads_whole_set(tmp_path):
+    # tifffile looks for the set's other files next to the path it opens, and
+    # zeroes the planes it can't find rather than failing
+    data, work = tmp_path / "data", tmp_path / "work"
+    data.mkdir()
+    work.mkdir()
+    files = write_multi_file_ome_tiff(data)
+    (staged := work / files[0].name).symlink_to(files[0])
+    img = load_image(staged)
+    assert [int(img.get_image_data("ZYX", C=c).max()) for c in range(2)] == [1, 2]
 
 
 def test_group_images_collapses_filesets_and_keeps_loose_images(tmp_path):
