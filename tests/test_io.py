@@ -791,6 +791,22 @@ def test_group_images_claims_what_bioformats_entry_points_use(
     assert sorted(opened) == ["Index.idx.xml", "settings.xml"]
 
 
+@pytest.mark.parametrize(
+    "given", [["stack.ics", "stack.ids"], ["stack.ids", "stack.ics"], ["stack.ids"]]
+)
+def test_group_images_bioformats_entry_point_ignores_input(
+    tmp_path, plugin_claims, fake_biofile, given
+):
+    used, _ = fake_biofile
+    plugin_claims({".ics": ["bioio-bioformats"], ".ids": ["bioio-bioformats"]})
+    for name in ("stack.ics", "stack.ids"):
+        (tmp_path / name).touch()
+        # As real Bio-Formats: the same list from either file
+        used[name] = ["stack.ics", "stack.ids"]
+    groups = group_images([tmp_path / n for n in given])
+    assert groups.images == [tmp_path / "stack.ics"]
+
+
 def test_group_images_needs_no_bioformats_without_candidates(
     tmp_path, plugin_claims, fake_biofile
 ):

@@ -625,11 +625,14 @@ def group_images(img_paths: Iterable[PathLike]) -> ImageGroups:
         p for p in candidates if p.resolve() not in claimed and _wants_used_files(p)
     ]
     if unclaimed:
+        given = {p.resolve(): p for p in candidates}
         for p, used in _bioformats_used_files(unclaimed).items():
             if used is None:
                 skipped[p] = "Bio-Formats could not open it"
             elif p.resolve() not in claimed:
-                claim(p, used)
+                # Bio-Formats lists a dataset's files in the same order from any
+                # of them, so the first is the entry point whichever was given
+                claim(given.get(used[0].resolve(), used[0]), used)
     entry_points: dict[Path, Path] = {}
     for p in candidates:
         if p in skipped:
