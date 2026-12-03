@@ -869,7 +869,7 @@ def test_group_images_needs_no_bioformats_without_candidates(
     # OME filesets and plain images are grouped without the JVM
     _, opened = fake_biofile
     plugin_claims({".tif": ["bioio-tifffile"], ".xml": ["bioio-bioformats"]})
-    members, companion = write_binary_only_fileset(tmp_path)
+    write_binary_only_fileset(tmp_path)
     write_tiff(tmp_path / "plain.tif")
     assert len(group_images(sorted(tmp_path.iterdir())).images) == 2
     assert opened == []

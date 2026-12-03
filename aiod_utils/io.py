@@ -440,7 +440,7 @@ def _probe_plugins(fpath: Path) -> type[Reader] | None:
         except FileNotFoundError:
             raise
         except UnsupportedFileFormatError:
-            pass
+            pass  # Declined, so try the next plugin
         # As bioio does: one plugin's broken probe must not hide another's
         except Exception as e:  # noqa: BLE001
             log.warning("Reader %s could not check %s: %s", name, fpath, e)
