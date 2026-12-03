@@ -556,7 +556,7 @@ def _wants_used_files(path: Path) -> bool:
     ):
         return False
     ext = _match_extension(name)
-    return ext is not None and BIOFORMATS_PLUGIN in _reader_table().by_ext[ext]
+    return ext is not None and _reader_table().by_ext[ext][0] == BIOFORMATS_PLUGIN
 
 
 def _bioformats_used_files(paths: list[Path]) -> dict[Path, list[Path] | None]:

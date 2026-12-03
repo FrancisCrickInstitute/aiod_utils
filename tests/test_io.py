@@ -841,6 +841,19 @@ def test_group_images_never_opens_dedicated_formats(
     assert opened == []
 
 
+def test_group_images_keeps_files_another_reader_reads_first(
+    tmp_path, plugin_claims, fake_biofile
+):
+    # Bio-Formats can't open it (no entry in the fake), but tifffile reads it
+    _, opened = fake_biofile
+    plugin_claims({".lsm": ["bioio-tifffile", "bioio-bioformats"]})
+    (p := tmp_path / "img.lsm").touch()
+    groups = group_images([p])
+    assert groups.images == [p]
+    assert groups.skipped == {}
+    assert opened == []
+
+
 # ── OME-Zarr: a folder that is one image ────────────────────────────────────
 
 
