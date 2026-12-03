@@ -524,8 +524,7 @@ def _skip_reason(path: Path) -> str | None:
 
 def _wants_used_files(path: Path) -> bool:
     """
-    Whether only Bio-Formats can tell which other files ``path`` uses, i.e. it
-    isn't a format handled here (TIFF, OME companion, Zarr, common 2D).
+    Whether only Bio-Formats can tell which other files ``path`` uses
     """
     name = path.name.lower()
     if path.is_dir() or name.endswith(
@@ -539,7 +538,7 @@ def _wants_used_files(path: Path) -> bool:
 def _bioformats_used_files(paths: list[Path]) -> dict[Path, list[Path] | None]:
     """
     Files each of ``paths`` uses according to Bio-Formats, or None for paths
-    it can't open. Starts the JVM, so only call it with candidates.
+    it can't open.
     """
     try:
         from bffile import BioFile
