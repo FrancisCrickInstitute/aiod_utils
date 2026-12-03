@@ -7,7 +7,7 @@ import sys
 import warnings
 import xml.etree.ElementTree as ET
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Container, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -561,26 +561,37 @@ def _wants_used_files(path: Path) -> bool:
     return ext is not None and _reader_table().by_ext[ext][0] == BIOFORMATS_PLUGIN
 
 
-def _bioformats_used_files(paths: list[Path]) -> dict[Path, list[Path] | None]:
+def _bioformats_datasets(
+    paths: list[Path], claimed: Container[Path]
+) -> Iterator[tuple[Path, tuple[Path, list[Path]] | None]]:
     """
-    Files each of ``paths`` uses according to Bio-Formats, or None for paths
-    it can't open.
+    For each of ``paths``, the entry point and files of its dataset according
+    to Bio-Formats, or None if it can't open it.
+
+    Paths already in ``claimed`` (by resolved path) when reached are passed
+    over, so a dataset is opened once however many of its files are given.
     """
     try:
         from bffile import BioFile
     except ModuleNotFoundError:
-        return {}
+        return
     _configure_bioformats_jvm()
-    used: dict[Path, list[Path] | None] = {}
     for path in paths:
+        if path.resolve() in claimed:
+            continue
         try:
             with BioFile(_bioformats_path(path), meta=False) as bf:
-                used[path] = [Path(f) for f in bf.used_files()]
+                used = [Path(f) for f in bf.used_files()]
+                headers = [Path(f) for f in bf.used_files(metadata_only=True)]
         # Bio-Formats raises many kinds of Java exception for files it can't read
         except Exception as e:  # noqa: BLE001
             log.info("Bio-Formats could not open %s: %s", path, e)
-            used[path] = None
-    return used
+            yield path, None
+            continue
+        # A header file (e.g. .ics over .ids) is the same whichever file was
+        # opened, but may be a side file (e.g. a .log) that isn't an image
+        entry = next((f for f in (*headers, *used) if _wants_used_files(f)), path)
+        yield path, (entry, used)
 
 
 @dataclass(frozen=True)
@@ -628,13 +639,12 @@ def group_images(img_paths: Iterable[PathLike]) -> ImageGroups:
     ]
     if unclaimed:
         given = {p.resolve(): p for p in candidates}
-        for p, used in _bioformats_used_files(unclaimed).items():
-            if used is None:
+        for p, dataset in _bioformats_datasets(unclaimed, claimed):
+            if dataset is None:
                 skipped[p] = "Bio-Formats could not open it"
-            elif p.resolve() not in claimed:
-                # Bio-Formats lists a dataset's files in the same order from any
-                # of them, so the first is the entry point whichever was given
-                claim(given.get(used[0].resolve(), used[0]), used)
+            else:
+                entry, used = dataset
+                claim(given.get(entry.resolve(), entry), used)
     entry_points: dict[Path, Path] = {}
     for p in candidates:
         if p in skipped:

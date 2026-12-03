@@ -767,11 +767,15 @@ def test_group_images_skips_what_is_not_an_image(tmp_path):
     }
 
 
+PIXEL_FILES = (".tif", ".ids", ".dv")
+
+
 @pytest.fixture
 def fake_biofile(monkeypatch, fake_scyjava_config):
     """
     Stand-in for bffile.BioFile reporting fixed used files, recording which
-    paths were opened (each open costs a JVM setId).
+    paths were opened (each open costs a JVM setId). Files with an extension
+    in PIXEL_FILES hold pixels; the rest are metadata.
     """
     used, opened = {}, []
 
@@ -788,8 +792,12 @@ def fake_biofile(monkeypatch, fake_scyjava_config):
         def __exit__(self, *args):
             pass
 
-        def used_files(self):
-            return [str(self.path.parent / f) for f in used[self.path.name]]
+        def used_files(self, *, metadata_only=False):
+            return [
+                str(self.path.parent / f)
+                for f in used[self.path.name]
+                if not (metadata_only and f.endswith(PIXEL_FILES))
+            ]
 
     module = types.ModuleType("bffile")
     module.BioFile = BioFile
@@ -825,17 +833,34 @@ def test_group_images_claims_what_bioformats_entry_points_use(
 @pytest.mark.parametrize(
     "given", [["stack.ics", "stack.ids"], ["stack.ids", "stack.ics"], ["stack.ids"]]
 )
+@pytest.mark.parametrize(
+    "listed", [["stack.ics", "stack.ids"], ["stack.ids", "stack.ics"]]
+)
 def test_group_images_bioformats_entry_point_ignores_input(
-    tmp_path, plugin_claims, fake_biofile, given
+    tmp_path, plugin_claims, fake_biofile, given, listed
 ):
-    used, _ = fake_biofile
+    used, opened = fake_biofile
     plugin_claims({".ics": ["bioio-bioformats"], ".ids": ["bioio-bioformats"]})
     for name in ("stack.ics", "stack.ids"):
         (tmp_path / name).touch()
-        # As real Bio-Formats: the same list from either file
-        used[name] = ["stack.ics", "stack.ids"]
+        used[name] = listed
     groups = group_images([tmp_path / n for n in given])
+    # The header, whichever order Bio-Formats lists the files in
     assert groups.images == [tmp_path / "stack.ics"]
+    # The first file opened claims the other, which is not opened again
+    assert opened == given[:1]
+
+
+def test_group_images_bioformats_entry_point_is_never_a_side_file(
+    tmp_path, plugin_claims, fake_biofile
+):
+    # e.g. DeltaVision's .log: metadata, but not something to open as an image
+    used, _ = fake_biofile
+    plugin_claims({".dv": ["bioio-bioformats"]})
+    (img := tmp_path / "img.dv").touch()
+    (tmp_path / "img.dv.log").touch()
+    used[img.name] = ["img.dv.log", "img.dv"]
+    assert group_images(sorted(tmp_path.iterdir())).images == [img]
 
 
 def test_group_images_needs_no_bioformats_without_candidates(
