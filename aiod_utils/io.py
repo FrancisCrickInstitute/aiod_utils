@@ -123,8 +123,6 @@ log = logging.getLogger(__name__)
 class _ReaderTable:
     # Extension -> names of the plugins that may read it, in bioio's order
     by_ext: dict[str, tuple[str, ...]]
-    # Longest first, so e.g. .ome.tiff wins over .tiff
-    longest_first: tuple[str, ...]
     entries: dict[str, PluginEntry]
 
 
@@ -138,6 +136,9 @@ def _reader_table() -> _ReaderTable:
     """
     by_ext, entries = {}, {}
     for ext, plugins in get_plugins(use_cache=True).items():
+        # _match_extension only looks up suffixes that start at a dot
+        if not ext.startswith("."):
+            ext = "." + ext
         names = []
         for plugin in plugins:
             name = plugin.entrypoint.name
@@ -145,22 +146,23 @@ def _reader_table() -> _ReaderTable:
             if not (ext in EXCLUDED_EXTENSIONS and name == BIOFORMATS_PLUGIN):
                 names.append(name)
         if names:
-            by_ext[ext] = tuple(names)
+            # Merged, in case a plugin lists both "ext" and ".ext"
+            by_ext[ext] = tuple(dict.fromkeys((*by_ext.get(ext, ()), *names)))
     for ext, names in _EXTRA_EXTENSIONS.items():
         by_ext.setdefault(ext, names)
-    return _ReaderTable(
-        by_ext=by_ext,
-        longest_first=tuple(sorted(by_ext, key=len, reverse=True)),
-        entries=entries,
-    )
+    return _ReaderTable(by_ext=by_ext, entries=entries)
 
 
-def _match_extension(fname: str, extensions: Iterable[str]) -> str | None:
-    """First of ``extensions`` that ``fname`` ends with, so pass longest first."""
+def _match_extension(fname: str) -> str | None:
+    """Longest readable extension ``fname`` ends with (e.g. .ome.tiff over .tiff)."""
+    by_ext = _reader_table().by_ext
     fname = fname.lower()
-    for ext in extensions:
-        if fname.endswith(ext):
-            return ext
+    # Leftmost dot first gives the longest candidate
+    dot = fname.find(".")
+    while dot != -1:
+        if fname[dot:] in by_ext:
+            return fname[dot:]
+        dot = fname.find(".", dot + 1)
     return None
 
 
@@ -407,7 +409,7 @@ def _probe_plugins(fpath: Path) -> type[Reader] | None:
     and configures the JVM before Bio-Formats' probe can start it.
     """
     table = _reader_table()
-    ext = _match_extension(fpath.name, table.longest_first)
+    ext = _match_extension(fpath.name)
     if ext is None:
         return None
     for name in table.by_ext[ext]:
@@ -515,7 +517,7 @@ def _skip_reason(path: Path) -> str | None:
         if _is_zarr_store(path):
             return "Zarr store without a .zarr suffix, which an image ID needs"
         return "folder"
-    if _match_extension(name, _reader_table().longest_first) is None:
+    if _match_extension(name) is None:
         return "no reader for this file type"
     return None
 
@@ -530,9 +532,8 @@ def _wants_used_files(path: Path) -> bool:
         (".tif", ".tiff", COMPANION_EXT, ".zarr", ".jpg", ".jpeg", ".png")
     ):
         return False
-    table = _reader_table()
-    ext = _match_extension(name, table.longest_first)
-    return ext is not None and BIOFORMATS_PLUGIN in table.by_ext[ext]
+    ext = _match_extension(name)
+    return ext is not None and BIOFORMATS_PLUGIN in _reader_table().by_ext[ext]
 
 
 def _bioformats_used_files(paths: list[Path]) -> dict[Path, list[Path] | None]:
@@ -663,15 +664,14 @@ def get_image_id(img_path: str | Path) -> ImageId:
         )
     # Same extension table resolve_reader probes, so an ID never exists for a
     # file it would not even try to read
-    table = _reader_table()
-    if (ext := _match_extension(name, table.longest_first)) is not None:
+    if (ext := _match_extension(name)) is not None:
         stem = _dataset_name(entry, ext) or name[: -len(ext)]
         return ImageId(stem=stem, ext=name[-len(ext) :])
     # If still no match, then raise an error so we can avoid more obscure errors later in the pipeline
     raise ValueError(
         f"Image path {img_path} has an unrecognized extension "
         f"'{Path(img_path).suffix}' - no installed bioio reader supports it. "
-        f"Accepted extensions: {sorted(table.by_ext)}"
+        f"Accepted extensions: {sorted(_reader_table().by_ext)}"
     )
 
 

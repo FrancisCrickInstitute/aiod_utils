@@ -234,6 +234,12 @@ def test_resolve_reader_probes_xml_content(
     assert resolve_reader(tmp_path / "Index.idx.xml") is expected
 
 
+def test_extension_without_leading_dot_still_matches(plugin_claims):
+    plugin_claims({"vsi": ["bioio-a"], ".vsi": ["bioio-b"]})
+    assert get_image_id("/nowhere/slide.vsi").value == "slide_vsi"
+    assert io_mod._reader_table().by_ext[".vsi"] == ("bioio-a", "bioio-b")
+
+
 def test_resolve_reader_respects_bioio_plugin_order(
     tmp_path, fake_scyjava_config, plugin_claims
 ):
