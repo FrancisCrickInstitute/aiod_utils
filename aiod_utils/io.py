@@ -96,7 +96,7 @@ _EXTRA_EXTENSIONS = {
     # Bio-Formats only lists .ome, which would leave ".companion" in the stem,
     # and listing it here gives companions an ID even without the extra
     ".companion.ome": (BIOFORMATS_PLUGIN,),
-    # bioio-imageio only lists .jpg, though its probe reads .jpeg too
+    # bioio-imageio only lists .jpg, but it reads .jpeg too
     ".jpeg": ("bioio-imageio",),
 }
 
@@ -199,10 +199,8 @@ class _TiffInfo(NamedTuple):
     name: str = ""
 
 
-# Finding an entry point and its name only needs a few attributes, so these
-# read them with ElementTree. ome_types (what bioio-ome-tiff parses with) is
-# overkill here: it is ~25x slower on a large plate companion, and only works
-# on vendor exports (e.g. Leica/Viventis) with schema validation turned off
+# NOTE: ome_types much slower and we only need a few attrs
+# Also, some vendor exports (e.g. Leica) needed ome validation off
 def _local_tag(elem: ET.Element) -> str:
     return elem.tag.rpartition("}")[2]
 
@@ -247,7 +245,7 @@ def _inspect_tiff(fpath: Path) -> _TiffInfo | None:
     which holds the scale and the layout of the whole fileset (e.g. one file
     per channel).
 
-    Cached, as get_image_id calls this for every TIFF and napari calls that
+    We cache this in _inspect_tiff_at as get_image_id calls this for every TIFF and napari calls that
     per path repeatedly.
     """
     if (key := _stat_key(fpath)) is None:
@@ -304,8 +302,6 @@ def _read_companion(fpath: Path) -> _CompanionInfo | None:
 @functools.lru_cache(maxsize=1024)
 def _read_companion_at(key: tuple[str, int, int]) -> _CompanionInfo | None:
     try:
-        # Parsing bytes lets ElementTree honour a BOM, which vendor exports
-        # (e.g. Leica/Viventis) start with
         root = ET.fromstring(Path(key[0]).read_bytes())
     except (OSError, ET.ParseError):
         return None
@@ -317,8 +313,8 @@ def _sibling_path(fpath: Path, name: str) -> Path:
     A file an OME-TIFF names (its companion, or another file of its set),
     which the spec makes relative to the naming file. Prefer the path as
     given, so it compares equal to the same file listed directly, but fall
-    back to the symlink's target dir: Segment-Flow stages each image alone as
-    a symlink in a work dir.
+    back to the symlink's target dir as Segment-Flow stages each image alone
+    as a symlink in a work dir.
     """
     sibling = fpath.parent / name
     if sibling.is_file() or not fpath.is_symlink():
@@ -580,9 +576,7 @@ def get_image_id(img_path: str | Path) -> ImageId:
 def _dataset_name(entry: Path, ext: str) -> str | None:
     """
     Name of the dataset a multi-file entry point opens: its metadata's name
-    (see _ome_name), else its folder. Its own file name often doesn't identify
-    it: Leica/Viventis name every companion "ome-tiff.companion.ome", and
-    Operetta every plate "Index.idx.xml".
+    (see _ome_name), else its folder.
     """
     if ext == COMPANION_EXT:
         info = _read_companion(entry)
