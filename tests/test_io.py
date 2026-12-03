@@ -371,6 +371,80 @@ def test_load_image_gives_other_readers_the_path_as_given(
     assert opened == [staged]
 
 
+# ── dedicated readers first, Bio-Formats as the fallback ────────────────────
+
+
+def test_resolve_reader_falls_back_when_dedicated_plugin_missing(
+    tmp_path, fake_scyjava_config, plugin_claims, monkeypatch
+):
+    # None in sys.modules makes importlib.import_module raise ModuleNotFoundError
+    monkeypatch.setitem(sys.modules, "bioio_nd2", None)
+    bioformats = fake_reader("bf")
+    plugin_claims({".nd2": ["bioio-bioformats"]}, {"bioio-bioformats": bioformats})
+    with pytest.warns(UserWarning, match="bioio_nd2 for img.nd2 not installed"):
+        assert resolve_reader(tmp_path / "img.nd2") is bioformats
+
+
+@pytest.fixture
+def broken_nd2(tmp_path, fake_module, fake_scyjava_config, plugin_claims, monkeypatch):
+    """An .nd2 its dedicated reader fails to open; returns (path, BF reader)."""
+
+    class Broken:
+        pass
+
+    class Bioformats:
+        pass
+
+    fake_module("bioio_nd2", reader=Broken)
+    fake_module("bioio_bioformats", reader=Bioformats)
+    plugin_claims({".nd2": ["bioio-nd2", "bioio-bioformats"]})
+    fpath = tmp_path / "img.nd2"
+    fpath.touch()
+
+    class Image:
+        def __init__(self, path, reader):
+            self.reader = reader
+
+        @property
+        def scenes(self):
+            # As bioio-nd2: opening succeeds, the first metadata read fails
+            if self.reader is Broken:
+                raise ValueError("corrupt chunk map")
+            return ()
+
+    monkeypatch.setattr(io_mod, "BioImage", Image)
+    return fpath, Bioformats
+
+
+def test_load_image_falls_back_to_bioformats(broken_nd2):
+    fpath, bioformats = broken_nd2
+    with pytest.warns(UserWarning, match="could not read img.nd2.*Bio-Formats"):
+        assert load_image(fpath).reader is bioformats
+
+
+def test_load_image_raises_dedicated_error_when_bioformats_fails_too(
+    broken_nd2, monkeypatch
+):
+    fpath, _ = broken_nd2
+
+    def fail(path, reader):
+        raise ValueError(f"{reader.__name__} failed")
+
+    monkeypatch.setattr(io_mod, "BioImage", fail)
+    with pytest.warns(UserWarning), pytest.raises(ValueError, match="Broken") as exc:
+        load_image(fpath)
+    assert exc.value.__notes__ == [
+        "Bio-Formats could not read it either: Bioformats failed"
+    ]
+
+
+def test_load_image_keeps_an_explicit_reader(broken_nd2):
+    # A caller naming the reader gets that reader's error, not a fallback
+    fpath, _ = broken_nd2
+    with pytest.raises(ValueError, match="corrupt"):
+        load_image(fpath, reader=sys.modules["bioio_nd2"].Reader)
+
+
 # ── TIFFs: routed by content, not just extension ────────────────────────────
 
 
@@ -726,6 +800,18 @@ def test_group_images_needs_no_bioformats_without_candidates(
     members, companion = write_binary_only_fileset(tmp_path)
     write_tiff(tmp_path / "plain.tif")
     assert len(group_images(sorted(tmp_path.iterdir())).images) == 2
+    assert opened == []
+
+
+@pytest.mark.parametrize("ext", [".nd2", ".czi", ".lif"])
+def test_group_images_never_opens_dedicated_formats(
+    tmp_path, plugin_claims, fake_biofile, ext
+):
+    _, opened = fake_biofile
+    plugin_claims({ext: ["bioio-bioformats"]})
+    p = tmp_path / f"img{ext}"
+    p.touch()
+    assert group_images([p]).images == [p]
     assert opened == []
 
 

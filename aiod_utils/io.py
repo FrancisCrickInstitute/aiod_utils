@@ -1,4 +1,5 @@
 import functools
+import importlib
 import json
 import logging
 import os
@@ -99,6 +100,17 @@ _EXTRA_EXTENSIONS = {
     ".companion.ome": (BIOFORMATS_PLUGIN,),
     # bioio-imageio only lists .jpg, but it reads .jpeg too
     ".jpeg": ("bioio-imageio",),
+}
+# Formats with their own plugin are preferred over Bio-Formats
+# Formalise this to avoid premature spin up of Java and ensuing lag
+_DEDICATED_READERS = {
+    ".zarr": "bioio_ome_zarr",
+    ".jpg": "bioio_imageio",
+    ".jpeg": "bioio_imageio",
+    ".png": "bioio_imageio",
+    ".nd2": "bioio_nd2",
+    ".czi": "bioio_czi",
+    ".lif": "bioio_lif",
 }
 
 COMPANION_EXT = ".companion.ome"
@@ -448,33 +460,15 @@ def resolve_reader(fpath: PathLike) -> type[Reader] | None:
     try:
         if name.endswith((".tif", ".tiff")):
             return _resolve_tiff_reader(fpath)
-        elif name.endswith(".zarr"):
-            from bioio_ome_zarr import Reader as ZarrReader
-
-            return ZarrReader
-        elif name.endswith((".jpg", ".jpeg", ".png")):
-            from bioio_imageio import Reader as ImageIOReader
-
-            return ImageIOReader
-        elif name.endswith(".nd2"):
-            from bioio_nd2 import Reader as ND2Reader
-
-            return ND2Reader
-        elif name.endswith(".czi"):
-            from bioio_czi import Reader as CZIReader
-
-            return CZIReader
-        elif name.endswith(".lif"):
-            from bioio_lif import Reader as LIFReader
-
-            return LIFReader
+        if (module := _DEDICATED_READERS.get(fpath.suffix.lower())) is not None:
+            return importlib.import_module(module).Reader
     except ModuleNotFoundError as e:
         warnings.warn(
             f"Recommended reader plugin {e.name} for {fpath.name} not installed",
             stacklevel=2,
         )
-        return None
-    # Long tail of formats with no dedicated lightweight reader
+    # Long tail of formats, or any other installed plugin (e.g. Bio-Formats)
+    # when the dedicated one is missing
     return _probe_plugins(fpath)
 
 
@@ -555,8 +549,10 @@ def _wants_used_files(path: Path) -> bool:
     Whether only Bio-Formats can tell which other files ``path`` uses
     """
     name = path.name.lower()
-    if path.is_dir() or name.endswith(
-        (".tif", ".tiff", COMPANION_EXT, ".zarr", ".jpg", ".jpeg", ".png")
+    if (
+        path.is_dir()
+        or name.endswith((".tif", ".tiff", COMPANION_EXT))
+        or path.suffix.lower() in _DEDICATED_READERS
     ):
         return False
     ext = _match_extension(name)
@@ -898,9 +894,10 @@ def load_image(
     fpath = Path(fpath)
     if not fpath.exists():
         raise FileNotFoundError(f"File {fpath} does not exist.")
+    resolved = reader is None
     # Never hand BioImage reader=None: it would redo detection over bioio's
     # unfiltered plugins (see resolve_reader)
-    if reader is None and (reader := resolve_reader(fpath)) is None:
+    if resolved and (reader := resolve_reader(fpath)) is None:
         raise UnsupportedFileFormatError(
             "aiod_utils", str(fpath), msg_extra=_missing_reader_hint()
         )
@@ -913,14 +910,28 @@ def load_image(
         read_path, n_series = series[0], len(series)
     try:
         img = BioImage(read_path, reader=reader)
+        # Some readers (e.g. bioio-nd2) open lazily, so a bad file only fails here
+        n_scenes = len(img.scenes)
     except Exception as e:
         if (companion := _binary_only_companion(fpath)) is not None:
             e.add_note(
                 f"{fpath.name} is a member of a binary-only OME-TIFF fileset, "
                 f"read through its companion {companion}"
             )
-        raise
-    if (n_scenes := max(n_series, len(img.scenes))) > 1:
+        if not resolved or (fallback := _bioformats_fallback(fpath, reader)) is None:
+            raise
+        warnings.warn(
+            f"{reader.__module__} could not read {fpath.name} ({e}); reading it "
+            "with Bio-Formats, which may give a partial image if it is damaged",
+            stacklevel=2,
+        )
+        try:
+            img = BioImage(_bioformats_path(fpath), reader=fallback)
+            n_scenes = len(img.scenes)
+        except Exception as bf_error:  # noqa: BLE001
+            e.add_note(f"Bio-Formats could not read it either: {bf_error}")
+            raise e from None
+    if (n_scenes := max(n_series, n_scenes)) > 1:
         # TODO (notes/scenes-support.md): one image per scene
         warnings.warn(
             f"{fpath.name} holds {n_scenes} images (scenes/series); only the "
@@ -928,6 +939,21 @@ def load_image(
             stacklevel=2,
         )
     return img
+
+
+def _bioformats_fallback(fpath: Path, failed: type[Reader]) -> type[Reader] | None:
+    """
+    Bio-Formats reader to retry ``fpath`` with after ``failed`` could not
+    open it, or None if Bio-Formats is not installed or does not claim it.
+    """
+    if _is_bioformats(failed) or (ext := _match_extension(fpath.name)) is None:
+        return None
+    if BIOFORMATS_PLUGIN not in _reader_table().by_ext[ext]:
+        return None
+    try:
+        return _bioformats_reader()
+    except ModuleNotFoundError:
+        return None
 
 
 def _missing_reader_hint() -> str | None:
