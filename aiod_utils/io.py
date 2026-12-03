@@ -1,4 +1,5 @@
 import functools
+import json
 import logging
 import os
 import sys
@@ -504,6 +505,33 @@ def _is_zarr_store(path: Path) -> bool:
     return any((path / name).is_file() for name in (".zattrs", ".zgroup", "zarr.json"))
 
 
+def _zarr_attrs(path: Path) -> dict:
+    """
+    Root attributes of a Zarr store (v2 .zattrs, or v3 zarr.json, whose OME
+    attributes sit under "ome"), or {} if there are none.
+    """
+    for name in (".zattrs", "zarr.json"):
+        try:
+            doc = json.loads((path / name).read_text())
+        except (OSError, ValueError):
+            continue
+        attrs = doc.get("attributes", {}) if name == "zarr.json" else doc
+        return attrs.get("ome", attrs) if isinstance(attrs, dict) else {}
+    return {}
+
+
+def _bioformats2raw_series(path: Path) -> list[Path]:
+    """
+    Series of a bioformats2raw output (one OME-Zarr image per numbered
+    subgroup), or [] if ``path`` isn't one. bioio-ome-zarr refuses the root
+    of this layout but reads each series.
+    """
+    if "bioformats2raw.layout" not in _zarr_attrs(path):
+        return []
+    series = [p for p in path.iterdir() if p.name.isdigit() and _is_zarr_store(p)]
+    return sorted(series, key=lambda p: int(p.name))
+
+
 def _skip_reason(path: Path) -> str | None:
     """Why ``path`` is not an image (or part of one) to load, if it isn't."""
     name = path.name
@@ -613,6 +641,17 @@ def group_images(img_paths: Iterable[PathLike]) -> ImageGroups:
         entry = claimed.get(p.resolve()) or fileset_entry_point(p)
         entry_points.setdefault(entry.resolve(), entry)
     return ImageGroups(images=list(entry_points.values()), skipped=skipped)
+
+
+def images_in_folder(folder: PathLike) -> ImageGroups:
+    """
+    The images in a folder a user picked: the folder itself if it is one (an
+    OME-Zarr), otherwise its contents grouped by group_images.
+    """
+    folder = Path(folder)
+    if folder.name.lower().endswith(".zarr") and folder.is_dir():
+        return ImageGroups(images=[folder], skipped={})
+    return group_images(sorted(folder.iterdir()))
 
 
 @dataclass(frozen=True)
@@ -865,9 +904,30 @@ def load_image(
         raise UnsupportedFileFormatError(
             "aiod_utils", str(fpath), msg_extra=_missing_reader_hint()
         )
+    read_path = fpath
     if _is_bioformats(reader):
-        fpath = _bioformats_path(fpath)
-    return BioImage(fpath, reader=reader)
+        read_path = _bioformats_path(fpath)
+    n_series = 1
+    if fpath.is_dir() and (series := _bioformats2raw_series(fpath)):
+        # The root stays the entry point (and so the ID); only the read moves
+        read_path, n_series = series[0], len(series)
+    try:
+        img = BioImage(read_path, reader=reader)
+    except Exception as e:
+        if (companion := _binary_only_companion(fpath)) is not None:
+            e.add_note(
+                f"{fpath.name} is a member of a binary-only OME-TIFF fileset, "
+                f"read through its companion {companion}"
+            )
+        raise
+    if (n_scenes := max(n_series, len(img.scenes))) > 1:
+        # TODO (notes/scenes-support.md): one image per scene
+        warnings.warn(
+            f"{fpath.name} holds {n_scenes} images (scenes/series); only the "
+            "first is used.",
+            stacklevel=2,
+        )
+    return img
 
 
 def _missing_reader_hint() -> str | None:
@@ -875,9 +935,10 @@ def _missing_reader_hint() -> str | None:
         import bioio_bioformats  # noqa: F401
     except ModuleNotFoundError:
         return (
-            "No installed reader accepts it. Install aiod_utils[bioformats], or "
-            "convert the file first with bioformats2raw and point at the "
-            "converted output."
+            "No installed reader accepts it. Install the bioformats extra "
+            "(aiod_utils[bioformats], or aiod_napari[bioformats] for napari), "
+            "or convert the file first with bioformats2raw and point at the "
+            "converted .zarr output."
         )
     return None
 

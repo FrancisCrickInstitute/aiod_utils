@@ -18,6 +18,7 @@ from aiod_utils.io import (
     fileset_entry_point,
     get_image_id,
     group_images,
+    images_in_folder,
     load_image,
     prefetch_bioformats,
     resolve_reader,
@@ -343,7 +344,11 @@ def test_load_image_gives_bioformats_the_symlink_target(
     plugin_claims(
         {".vsi": ["bioio-bioformats"]}, {"bioio-bioformats": WrappedBioformats}
     )
-    monkeypatch.setattr(io_mod, "BioImage", lambda path, reader: opened.append(path))
+    monkeypatch.setattr(
+        io_mod,
+        "BioImage",
+        lambda path, reader: opened.append(path) or types.SimpleNamespace(scenes=()),
+    )
     staged, real = staged_symlink
     load_image(staged)
     assert probed == opened == [real.resolve()]
@@ -356,7 +361,11 @@ def test_load_image_gives_other_readers_the_path_as_given(
     fake_module("bioio_bioformats", reader=fake_reader("bf"))
     plugin_claims({".vsi": ["bioio-other"]})
     opened = []
-    monkeypatch.setattr(io_mod, "BioImage", lambda path, reader: opened.append(path))
+    monkeypatch.setattr(
+        io_mod,
+        "BioImage",
+        lambda path, reader: opened.append(path) or types.SimpleNamespace(scenes=()),
+    )
     staged, _ = staged_symlink
     load_image(staged)
     assert opened == [staged]
@@ -718,6 +727,100 @@ def test_group_images_needs_no_bioformats_without_candidates(
     write_tiff(tmp_path / "plain.tif")
     assert len(group_images(sorted(tmp_path.iterdir())).images) == 2
     assert opened == []
+
+
+# ── OME-Zarr: a folder that is one image ────────────────────────────────────
+
+
+def write_ome_zarr(path, n_channels=2, zarr_format=3):
+    from bioio.writers import OMEZarrWriter
+
+    data = np.stack([np.full(PLANE_SHAPE, c + 1, np.uint16) for c in range(n_channels)])
+    OMEZarrWriter(
+        store=str(path),
+        level_shapes=data.shape,
+        dtype=data.dtype,
+        axes_names=["c", "z", "y", "x"],
+        zarr_format=zarr_format,
+    ).write_full_volume(data)
+    return path
+
+
+def write_bioformats2raw(root, n_series=1):
+    """bioformats2raw's layout: a root group marking it, one image per series."""
+    root.mkdir()
+    (root / "zarr.json").write_text(
+        '{"zarr_format": 3, "node_type": "group", "attributes": '
+        '{"ome": {"version": "0.5", "bioformats2raw.layout": 3}}}'
+    )
+    for i in range(n_series):
+        write_ome_zarr(root / str(i), n_channels=i + 1)
+    return root
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_images_in_folder_picked_ome_zarr_is_one_image(tmp_path, zarr_format):
+    store = write_ome_zarr(tmp_path / "cells.ome.zarr", zarr_format=zarr_format)
+    assert images_in_folder(store).images == [store]
+
+
+def test_images_in_folder_keeps_zarr_children_whole(tmp_path):
+    store = write_ome_zarr(tmp_path / "cells.zarr")
+    plain = write_tiff(tmp_path / "plain.tif")
+    unnamed = write_ome_zarr(tmp_path / "no_suffix")
+    groups = images_in_folder(tmp_path)
+    assert groups.images == [store, plain]
+    assert groups.skipped == {
+        unnamed: "Zarr store without a .zarr suffix, which an image ID needs"
+    }
+
+
+def test_plain_ome_zarr_id_is_unchanged(tmp_path):
+    store = write_ome_zarr(tmp_path / "cells.ome.zarr")
+    assert get_image_id(store).value == "cells_ome_zarr"
+
+
+def test_bioformats2raw_root_reads_its_first_series(tmp_path):
+    root = write_bioformats2raw(tmp_path / "slide.zarr")
+    img = load_image(root)
+    assert img.dims.C == 1
+    assert get_image_id(root).value == "slide_zarr"
+    assert images_in_folder(tmp_path).images == [root]
+
+
+def test_bioformats2raw_root_with_several_series_warns(tmp_path):
+    root = write_bioformats2raw(tmp_path / "plate.zarr", n_series=2)
+    with pytest.warns(UserWarning, match="holds 2 images"):
+        load_image(root)
+
+
+def test_load_image_warns_when_only_the_first_scene_is_used(tmp_path, monkeypatch):
+    fpath = write_tiff(tmp_path / "multi.tif")
+    monkeypatch.setattr(
+        io_mod,
+        "BioImage",
+        lambda path, reader: types.SimpleNamespace(scenes=("a", "b")),
+    )
+    with pytest.warns(UserWarning, match="only the first is used"):
+        load_image(fpath)
+
+
+def test_load_image_names_the_companion_when_a_member_fails(
+    tmp_path, fake_module, fake_scyjava_config, monkeypatch
+):
+    class Bioformats:
+        pass
+
+    fake_module("bioio_bioformats", reader=Bioformats)
+    members, companion = write_binary_only_fileset(tmp_path)
+
+    def fail(path, reader):
+        raise UnsupportedFileFormatError("bf", str(path))
+
+    monkeypatch.setattr(io_mod, "BioImage", fail)
+    with pytest.raises(UnsupportedFileFormatError) as exc_info:
+        load_image(members[0])
+    assert companion.name in "".join(exc_info.value.__notes__)
 
 
 # ── get_image_id: one ID per dataset, whichever file is given ───────────────
