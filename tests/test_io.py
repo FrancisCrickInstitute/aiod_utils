@@ -4,6 +4,7 @@ import os
 import sys
 import types
 import uuid
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import numpy as np
@@ -685,6 +686,26 @@ def write_tiff(path):
 def test_fileset_entry_point_of_multi_file_ome_tiff_is_its_first_file(tmp_path):
     files = write_multi_file_ome_tiff(tmp_path, n_channels=3)
     assert {fileset_entry_point(f) for f in files} == {files[0]}
+
+
+def test_fileset_entry_point_of_master_file_set_is_its_master(tmp_path):
+    # The master holds the full metadata, which need not list it first; the
+    # other files embed only a pointer to it
+    files = write_multi_file_ome_tiff(tmp_path, n_channels=3)
+    master = files[1]
+    for f in (files[0], files[2]):
+        with tifffile.TiffFile(f) as tif:
+            root = ET.fromstring(tif.pages.first.description)
+        tifffile.tiffcomment(
+            f,
+            f'<OME xmlns="{OME_NS}" UUID="{root.get("UUID")}">'
+            f'<BinaryOnly MetadataFile="{master.name}" UUID="urn:uuid:{uuid.uuid4()}"/>'
+            "</OME>",
+        )
+    assert {fileset_entry_point(f) for f in files} == {master}
+    assert group_images(files).images == [master]
+    img = load_image(master)
+    assert [int(img.get_image_data("ZYX", C=c).max()) for c in range(3)] == [1, 2, 3]
 
 
 def test_multi_file_ome_tiff_reads_whole_set_from_any_file(tmp_path):

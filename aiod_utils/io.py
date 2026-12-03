@@ -477,8 +477,9 @@ def fileset_entry_point(img_path: PathLike) -> Path:
     The file that stands for the whole image ``img_path`` belongs to.
 
     Any file of a multi-file OME-TIFF reads as the whole set, so one file
-    stands for it: a binary-only member's companion, or else the first file
-    the set's metadata lists, which every file of the set lists the same.
+    stands for it: the companion or master file a binary-only member points
+    at, or else the first file the set's metadata lists, which every file of
+    the set lists the same.
     Anything else is its own entry point. For a batch of paths (e.g. a
     folder), use group_images, which also groups other multi-file formats.
     """
@@ -491,7 +492,8 @@ def fileset_entry_point(img_path: PathLike) -> Path:
     if info is not None and not info.binary_only and len(info.files) > 1:
         first = _sibling_path(img_path, info.files[0])
         if first.is_file():
-            return first
+            # In a master-file set, a binary-only first file points at the master
+            return _binary_only_companion(first) or first
     return img_path
 
 
