@@ -482,9 +482,8 @@ def fileset_entry_point(img_path: PathLike) -> Path:
     Any file of a multi-file OME-TIFF reads as the whole set, so one file
     stands for it: a binary-only member's companion, or else the first file
     the set's metadata lists, which every file of the set lists the same.
-    Anything else is its own entry point. Callers taking a batch of paths
-    (e.g. a folder) should canonicalise with this, or dedupe_filesets, before
-    deriving image IDs.
+    Anything else is its own entry point. For a batch of paths (e.g. a
+    folder), use group_images, which also groups other multi-file formats.
     """
     img_path = Path(img_path)
     if (companion := _binary_only_companion(img_path)) is not None:
@@ -499,18 +498,121 @@ def fileset_entry_point(img_path: PathLike) -> Path:
     return img_path
 
 
-def dedupe_filesets(img_paths: Iterable[PathLike]) -> list[Path]:
-    """
-    Entry points of ``img_paths``, once per image, in first-seen order.
+def _is_zarr_store(path: Path) -> bool:
+    return any((path / name).is_file() for name in (".zattrs", ".zgroup", "zarr.json"))
 
-    E.g. a folder of a binary-only fileset (companion plus one file per
-    channel) collapses to just the companion.
+
+def _skip_reason(path: Path) -> str | None:
+    """Why ``path`` is not an image (or part of one) to load, if it isn't."""
+    name = path.name
+    if name.startswith("."):
+        return "hidden file"
+    if not path.exists():
+        return "not found"
+    if path.is_dir():
+        if name.lower().endswith(".zarr"):
+            return None
+        if _is_zarr_store(path):
+            return "Zarr store without a .zarr suffix, which an image ID needs"
+        return "folder"
+    if _match_extension(name, _reader_table().longest_first) is None:
+        return "no reader for this file type"
+    return None
+
+
+def _wants_used_files(path: Path) -> bool:
     """
-    seen: dict[Path, Path] = {}
-    for p in img_paths:
-        entry = fileset_entry_point(p)
-        seen.setdefault(entry.resolve(), entry)
-    return list(seen.values())
+    Whether only Bio-Formats can tell which other files ``path`` uses, i.e. it
+    isn't a format handled here (TIFF, OME companion, Zarr, common 2D).
+    """
+    name = path.name.lower()
+    if path.is_dir() or name.endswith(
+        (".tif", ".tiff", COMPANION_EXT, ".zarr", ".jpg", ".jpeg", ".png")
+    ):
+        return False
+    table = _reader_table()
+    ext = _match_extension(name, table.longest_first)
+    return ext is not None and BIOFORMATS_PLUGIN in table.by_ext[ext]
+
+
+def _bioformats_used_files(paths: list[Path]) -> dict[Path, list[Path] | None]:
+    """
+    Files each of ``paths`` uses according to Bio-Formats, or None for paths
+    it can't open. Starts the JVM, so only call it with candidates.
+    """
+    try:
+        from bffile import BioFile
+    except ModuleNotFoundError:
+        return {}
+    _configure_bioformats_jvm()
+    used: dict[Path, list[Path] | None] = {}
+    for path in paths:
+        try:
+            with BioFile(_bioformats_path(path), meta=False) as bf:
+                used[path] = [Path(f) for f in bf.used_files()]
+        # Bio-Formats raises many kinds of Java exception for files it can't read
+        except Exception as e:  # noqa: BLE001
+            log.info("Bio-Formats could not open %s: %s", path, e)
+            used[path] = None
+    return used
+
+
+@dataclass(frozen=True)
+class ImageGroups:
+    """
+    The images a set of paths holds: ``images`` are their entry points, one
+    per image, and ``skipped`` maps each path that is not an image (or part
+    of one) to why.
+    """
+
+    images: list[Path]
+    skipped: dict[Path, str]
+
+
+def group_images(img_paths: Iterable[PathLike]) -> ImageGroups:
+    """
+    Group paths (e.g. a folder's contents) into the images they make up.
+
+    A multi-file dataset becomes one image, given by its entry point: an OME
+    companion claims the TIFFs it names, the files of a multi-file OME-TIFF
+    share one (see fileset_entry_point), and any other Bio-Formats entry
+    point claims the files Bio-Formats says it uses. Every other readable
+    path is an image of its own, and the rest are skipped. Only the
+    Bio-Formats case starts the JVM, and only when such a file is present.
+    """
+    skipped: dict[Path, str] = {}
+    candidates = []
+    for p in map(Path, img_paths):
+        if (reason := _skip_reason(p)) is not None:
+            skipped[p] = reason
+        else:
+            candidates.append(p)
+    # Members (by resolved path) -> the entry point that reads them
+    claimed: dict[Path, Path] = {}
+
+    def claim(entry: Path, files: Iterable[Path]) -> None:
+        for f in files:
+            claimed.setdefault(f.resolve(), entry)
+
+    for p in candidates:
+        if p.name.lower().endswith(COMPANION_EXT) and (info := _read_companion(p)):
+            claim(p, (p.resolve().parent / f for f in info.files))
+    unclaimed = [
+        p for p in candidates if p.resolve() not in claimed and _wants_used_files(p)
+    ]
+    if unclaimed:
+        for p, used in _bioformats_used_files(unclaimed).items():
+            if used is None:
+                skipped[p] = "Bio-Formats could not open it"
+            elif p.resolve() not in claimed:
+                claim(p, used)
+    entry_points: dict[Path, Path] = {}
+    for p in candidates:
+        if p in skipped:
+            continue
+        entry = claimed.get(p.resolve()) or fileset_entry_point(p)
+        entry_points.setdefault(entry.resolve(), entry)
+    return ImageGroups(images=list(entry_points.values()), skipped=skipped)
 
 
 @dataclass(frozen=True)

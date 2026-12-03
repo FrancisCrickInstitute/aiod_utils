@@ -15,9 +15,9 @@ import aiod_utils.io as io_mod
 from aiod_utils.io import (
     BIOFORMATS_VERSION,
     _configure_bioformats_jvm,
-    dedupe_filesets,
     fileset_entry_point,
     get_image_id,
+    group_images,
     load_image,
     prefetch_bioformats,
     resolve_reader,
@@ -608,28 +608,110 @@ def test_multi_file_ome_tiff_reads_whole_set_from_any_file(tmp_path):
         assert [int(img.get_image_data("ZYX", C=c).max()) for c in range(2)] == [1, 2]
 
 
-def test_dedupe_filesets_collapses_a_fileset_folder(tmp_path):
+def test_group_images_collapses_filesets_and_keeps_loose_images(tmp_path):
     members, companion = write_binary_only_fileset(tmp_path, n_channels=3)
-    plain = tmp_path / "plain.tif"
-    tifffile.imwrite(
-        plain, np.zeros(PLANE_SHAPE, dtype=np.uint8), photometric="minisblack"
-    )
-    other = tmp_path / "other.png"
-    assert dedupe_filesets([*members, plain, companion, other]) == [
-        companion,
-        plain,
-        other,
-    ]
+    multi = write_multi_file_ome_tiff(tmp_path)
+    plain = write_tiff(tmp_path / "plain.tif")
+    groups = group_images([*members, plain, *multi, companion])
+    assert groups.images == [companion, plain, multi[0]]
+    assert groups.skipped == {}
 
 
-def test_dedupe_filesets_matches_staged_member_to_listed_companion(tmp_path):
+def test_group_images_member_only_selection_resolves_to_companion(tmp_path):
+    members, companion = write_binary_only_fileset(tmp_path)
+    assert group_images(members[1:]).images == [companion]
+
+
+def test_group_images_matches_staged_member_to_listed_companion(tmp_path):
     data, work = tmp_path / "data", tmp_path / "work"
     data.mkdir()
     work.mkdir()
     members, companion = write_binary_only_fileset(data)
     staged = work / members[0].name
     staged.symlink_to(members[0])
-    assert dedupe_filesets([companion, staged]) == [companion]
+    assert group_images([companion, staged]).images == [companion]
+
+
+def test_group_images_skips_what_is_not_an_image(tmp_path):
+    # e.g. a folder dialog over an export, which always has some of these
+    plain = write_tiff(tmp_path / "plain.tif")
+    for name in [".DS_Store", "notes.json"]:
+        (tmp_path / name).write_text("{}")
+    (tmp_path / "subdir").mkdir()
+    groups = group_images(sorted(tmp_path.iterdir()))
+    assert groups.images == [plain]
+    assert groups.skipped == {
+        tmp_path / ".DS_Store": "hidden file",
+        tmp_path / "notes.json": "no reader for this file type",
+        tmp_path / "subdir": "folder",
+    }
+
+
+@pytest.fixture
+def fake_biofile(monkeypatch, fake_scyjava_config):
+    """
+    Stand-in for bffile.BioFile reporting fixed used files, recording which
+    paths were opened (each open costs a JVM setId).
+    """
+    used, opened = {}, []
+
+    class BioFile:
+        def __init__(self, path, **kwargs):
+            self.path = Path(path)
+
+        def __enter__(self):
+            opened.append(self.path.name)
+            if self.path.name not in used:
+                raise RuntimeError("loci.formats.FormatException")
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def used_files(self):
+            return [str(self.path.parent / f) for f in used[self.path.name]]
+
+    module = types.ModuleType("bffile")
+    module.BioFile = BioFile
+    monkeypatch.setitem(sys.modules, "bffile", module)
+    return used, opened
+
+
+def test_group_images_claims_what_bioformats_entry_points_use(
+    tmp_path, plugin_claims, fake_biofile
+):
+    used, opened = fake_biofile
+    plugin_claims(
+        {
+            ".tif": ["bioio-tifffile"],
+            ".xml": ["bioio-bioformats"],
+            ".htd": ["bioio-bioformats"],
+        }
+    )
+    plate = tmp_path / "Index.idx.xml"
+    wells = [write_tiff(tmp_path / f"r01c0{i}f01p01-ch1sk1fk1fl1.tif") for i in (1, 2)]
+    plate.write_text("<EvaluationInputData/>")
+    loose = write_tiff(tmp_path / "loose.tif")
+    stray = tmp_path / "settings.xml"
+    stray.write_text("<settings/>")
+    used[plate.name] = [plate.name, *(w.name for w in wells)]
+    # No entry for settings.xml: Bio-Formats can't open it
+    groups = group_images(sorted(tmp_path.iterdir()))
+    assert groups.images == [plate, loose]
+    assert groups.skipped == {stray: "Bio-Formats could not open it"}
+    assert sorted(opened) == ["Index.idx.xml", "settings.xml"]
+
+
+def test_group_images_needs_no_bioformats_without_candidates(
+    tmp_path, plugin_claims, fake_biofile
+):
+    # OME filesets and plain images are grouped without the JVM
+    _, opened = fake_biofile
+    plugin_claims({".tif": ["bioio-tifffile"], ".xml": ["bioio-bioformats"]})
+    members, companion = write_binary_only_fileset(tmp_path)
+    write_tiff(tmp_path / "plain.tif")
+    assert len(group_images(sorted(tmp_path.iterdir())).images) == 2
+    assert opened == []
 
 
 # ── get_image_id: one ID per dataset, whichever file is given ───────────────
@@ -732,8 +814,16 @@ def test_get_image_id_of_single_files_is_unchanged(tmp_path):
     assert get_image_id("/nowhere/cells.tif").value == "cells_tif"
 
 
-def test_jpeg_gets_an_id_like_jpg(tmp_path):
-    assert [get_image_id(p).value for p in ["a.jpeg", "b.jpg"]] == ["a_jpeg", "b_jpg"]
+def test_jpeg_gets_an_id_and_groups_like_jpg(tmp_path):
+    import imageio.v3 as iio
+
+    paths = [tmp_path / "a.jpeg", tmp_path / "b.jpg"]
+    for p in paths:
+        iio.imwrite(p, np.zeros((4, 4), np.uint8))
+    assert [get_image_id(p).value for p in paths] == ["a_jpeg", "b_jpg"]
+    groups = group_images(paths)
+    assert groups.images == paths
+    assert groups.skipped == {}
 
 
 def test_get_image_id_of_multi_file_ome_tiff_is_the_same_from_every_file(tmp_path):
@@ -820,3 +910,34 @@ def test_binary_only_fileset_reads_the_same_from_any_entry_point(tmp_path):
             int(img.get_image_data("ZYX", C=c).max()) for c in range(img.dims.C)
         ]
         assert channel_values == [1, 2], entry_point.name
+
+
+@pytest.mark.skipif(
+    not os.environ.get("AIOD_TEST_BIOFORMATS_FETCH"),
+    reason="Needs Java and the Bio-Formats jars; set AIOD_TEST_BIOFORMATS_FETCH=1",
+)
+def test_group_images_claims_bioformats_multi_file_datasets(tmp_path):
+    # ICS v1 keeps its header (.ics) and pixels (.ids) in separate files, and
+    # only Bio-Formats knows they belong together
+    pytest.importorskip("bioio_bioformats")
+    rows = [
+        ["ics_version", "1.0"],
+        ["filename", "stack"],
+        ["layout", "parameters", "3"],
+        ["layout", "order", "bits", "x", "y"],
+        ["layout", "sizes", "16", "8", "6"],
+        ["layout", "coordinates", "video"],
+        ["layout", "significant_bits", "16"],
+        ["representation", "format", "integer"],
+        ["representation", "sign", "unsigned"],
+        ["representation", "compression", "uncompressed"],
+        ["representation", "byte_order", "1", "2"],
+        ["end"],
+    ]
+    header = tmp_path / "stack.ics"
+    header.write_text("\t\n" + "\n".join("\t".join(r) for r in rows) + "\n")
+    (tmp_path / "stack.ids").write_bytes(np.arange(48, dtype="<u2").tobytes())
+    plain = write_tiff(tmp_path / "plain.tif")
+    groups = group_images(sorted(tmp_path.iterdir()))
+    assert groups.images == [plain, header]
+    assert load_image(header).dims.X == 8
