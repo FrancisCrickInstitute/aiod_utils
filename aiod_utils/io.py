@@ -1,16 +1,26 @@
+import functools
+import importlib
+import json
+import logging
 import os
+import sys
 import warnings
+import xml.etree.ElementTree as ET
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Container, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 import dask.array as da
 import numpy as np
 import pandas as pd
 from bioio import BioImage, writers
-from bioio.plugins import get_plugins
-from bioio_base.exceptions import InvalidDimensionOrderingError
+from bioio.plugins import PluginEntry, get_plugins
+from bioio_base.exceptions import (
+    InvalidDimensionOrderingError,
+    UnsupportedFileFormatError,
+)
 from bioio_base.reader import Reader
 
 PathLike = str | Path
@@ -75,57 +85,584 @@ def prefetch_bioformats() -> str:
     return str(scyjava.jimport("loci.formats.FormatTools").VERSION)
 
 
-def _guess_reader(fpath: PathLike) -> type[Reader] | None:
-    ext = "".join(Path(fpath).suffixes).lower()
-    try:
-        if ext.endswith((".ome.tiff", ".ome.tif")):
-            from bioio_ome_tiff import Reader as OMETiffReader
+# Bio-Formats claims these for tabular text or plain documents, so a file with
+# one is rarely an image to segment, and probing it would start the JVM for e.g.
+# every CSV dropped in napari. .xml is not here: it is the entry point of
+# several multi-file formats (e.g. Operetta), so Bio-Formats probes its content
+EXCLUDED_EXTENSIONS = frozenset({".txt", ".csv", ".html"})
+BIOFORMATS_PLUGIN = "bioio-bioformats"
+# Extensions bioio's plugins don't register as one, which must still match whole
+_EXTRA_EXTENSIONS = {
+    # bioio-ome-zarr only lists .zarr
+    ".ome.zarr": ("bioio-ome-zarr",),
+    # Bio-Formats only lists .ome, which would leave ".companion" in the stem,
+    # and listing it here gives companions an ID even without the extra
+    ".companion.ome": (BIOFORMATS_PLUGIN,),
+    # bioio-imageio only lists .jpg, but it reads .jpeg too
+    ".jpeg": ("bioio-imageio",),
+}
+# Formats with their own plugin are preferred over Bio-Formats
+# Formalise this to avoid premature spin up of Java and ensuing lag
+_DEDICATED_READERS = {
+    ".zarr": "bioio_ome_zarr",
+    ".jpg": "bioio_imageio",
+    ".jpeg": "bioio_imageio",
+    ".png": "bioio_imageio",
+    ".nd2": "bioio_nd2",
+    ".czi": "bioio_czi",
+    ".lif": "bioio_lif",
+}
 
-            return OMETiffReader
-        elif ext.endswith((".tif", ".tiff")):
-            from bioio_tifffile import Reader as TiffReader
+COMPANION_EXT = ".companion.ome"
+# Entry points whose file name is fixed by their format, so it says nothing
+# about the dataset; the folder holding it names the dataset instead
+_FIXED_NAME_ENTRY_POINTS = frozenset(
+    {
+        "index.idx.xml",  # Operetta / Harmony
+        "index.ref.xml",
+        "index.xml",
+        "measurementresult.xml",  # CellVoyager
+        "measurementresult.ome.xml",
+    }
+)
+# Not valid in file names on every OS a mask can be written on (napari runs
+# on Windows too), and metadata-derived names are free text
+_UNSAFE_NAME_CHARS = str.maketrans(dict.fromkeys('<>:"/\\|?*', "_"))
 
-            return TiffReader
-        elif ext.endswith((".zarr", ".ome.zarr")):
-            from bioio_ome_zarr import Reader as ZarrReader
+log = logging.getLogger(__name__)
 
-            return ZarrReader
-        elif ext.endswith((".jpg", ".jpeg", ".png")):
-            from bioio_imageio import Reader as ImageIOReader
 
-            return ImageIOReader
-        elif ext.endswith((".nd2",)):
-            from bioio_nd2 import Reader as ND2Reader
+@dataclass(frozen=True)
+class _ReaderTable:
+    # Extension -> names of the plugins that may read it, in bioio's order
+    by_ext: dict[str, tuple[str, ...]]
+    entries: dict[str, PluginEntry]
 
-            return ND2Reader
-        elif ext in [".czi"]:
-            from bioio_czi import Reader as CZIReader
 
-            return CZIReader
-        elif ext in [".lif"]:
-            from bioio_lif import Reader as LIFReader
+@functools.cache
+def _reader_table() -> _ReaderTable:
+    """
+    Installed bioio plugins by extension, minus Bio-Formats' excluded claims.
 
-            return LIFReader
-        else:
-            # Long tail of formats with no dedicated lightweight reader: fall
-            # back to bioio-bioformats if the (optional, heavy) extra is
-            # installed, otherwise let the except block below point the user
-            # at it, or at pre-converting with bioformats2raw.
-            from bioio_bioformats import Reader as BioformatsReader
+    Cached because get_plugins(use_cache=True) is fixed for the process anyway,
+    and this is hit per path by napari and Segment-Flow.
+    """
+    by_ext, entries = {}, {}
+    for ext, plugins in get_plugins(use_cache=True).items():
+        # _match_extension only looks up suffixes that start at a dot
+        if not ext.startswith("."):
+            ext = "." + ext
+        names = []
+        for plugin in plugins:
+            name = plugin.entrypoint.name
+            entries.setdefault(name, plugin)
+            if not (ext in EXCLUDED_EXTENSIONS and name == BIOFORMATS_PLUGIN):
+                names.append(name)
+        if names:
+            # Merged, in case a plugin lists both "ext" and ".ext"
+            by_ext[ext] = tuple(dict.fromkeys((*by_ext.get(ext, ()), *names)))
+    for ext, names in _EXTRA_EXTENSIONS.items():
+        by_ext.setdefault(ext, names)
+    return _ReaderTable(by_ext=by_ext, entries=entries)
 
-            _configure_bioformats_jvm()
-            return BioformatsReader
-    except ModuleNotFoundError as e:
-        message = (
-            f"Recommended reader plugin {e.name} for file extension {ext} not installed"
-        )
-        if e.name == "bioio_bioformats":
-            message += (
-                ". Install aiod_utils[bioformats], or convert the file first "
-                "with bioformats2raw and point at the converted output."
-            )
-        warnings.warn(message, stacklevel=2)
+
+def _match_extension(fname: str) -> str | None:
+    """Longest readable extension ``fname`` ends with (e.g. .ome.tiff over .tiff)."""
+    by_ext = _reader_table().by_ext
+    fname = fname.lower()
+    # Leftmost dot first gives the longest candidate
+    dot = fname.find(".")
+    while dot != -1:
+        if fname[dot:] in by_ext:
+            return fname[dot:]
+        dot = fname.find(".", dot + 1)
     return None
+
+
+def _bioformats_reader() -> type[Reader]:
+    from bioio_bioformats import Reader as BioformatsReader
+
+    _configure_bioformats_jvm()
+    return BioformatsReader
+
+
+def _bioformats_path(fpath: Path) -> Path:
+    """
+    Bio-Formats finds the rest of a multi-file image (e.g. a companion's
+    member TIFFs) relative to the path it is given, and both its probe and its
+    read fail when that is a symlink staged alone, as Segment-Flow does.
+    """
+    return fpath.resolve()
+
+
+def _is_bioformats(reader: type[Reader]) -> bool:
+    # A Bio-Formats reader class implies its module is already imported, so
+    # this never imports the optional (heavy) extra itself
+    module = sys.modules.get("bioio_bioformats")
+    return module is not None and issubclass(reader, module.Reader)
+
+
+class _TiffInfo(NamedTuple):
+    is_ome: bool
+    binary_only: bool
+    # Companion of a binary-only member, relative to the member's directory
+    metadata_file: str | None = None
+    # Files a multi-file OME-TIFF's metadata spreads its planes over, relative
+    # to this file's directory (may include this file itself)
+    files: tuple[str, ...] = ()
+    # Name of the dataset per its metadata (see _ome_name), "" if unnamed
+    name: str = ""
+
+
+# NOTE: ome_types much slower and we only need a few attrs
+# Also, some vendor exports (e.g. Leica) needed ome validation off
+def _local_tag(elem: ET.Element) -> str:
+    return elem.tag.rpartition("}")[2]
+
+
+def _ome_name(root: ET.Element) -> str:
+    """
+    What an OME document calls its dataset: the first named Plate, else the
+    first named Image (a plate's Images name single fields), else "".
+    """
+    for tag in ("Plate", "Image"):
+        for elem in root:
+            if _local_tag(elem) == tag and (name := elem.get("Name")):
+                return name
+    return ""
+
+
+def _ome_files(root: ET.Element) -> tuple[str, ...]:
+    """Files named by an OME document's TiffData, in document order."""
+    names = (
+        elem.get("FileName")
+        for elem in root.iter()
+        if _local_tag(elem) == "UUID" and elem.get("FileName")
+    )
+    return tuple(dict.fromkeys(names))
+
+
+def _stat_key(fpath: Path) -> tuple[str, int, int] | None:
+    """Cache key that changes whenever the file does, or None if it's missing."""
+    try:
+        stat = fpath.stat()
+    except OSError:
+        return None
+    return str(fpath), stat.st_mtime_ns, stat.st_size
+
+
+def _inspect_tiff(fpath: Path) -> _TiffInfo | None:
+    """
+    What a TIFF's embedded metadata says about how to read it, or None if it
+    can't be opened.
+
+    Binary-only OME-TIFF members embed just a pointer to a companion file,
+    which holds the scale and the layout of the whole fileset (e.g. one file
+    per channel).
+
+    We cache this in _inspect_tiff_at as get_image_id calls this for every TIFF and napari calls that
+    per path repeatedly.
+    """
+    if (key := _stat_key(fpath)) is None:
+        return None
+    return _inspect_tiff_at(key)
+
+
+@functools.lru_cache(maxsize=4096)
+def _inspect_tiff_at(key: tuple[str, int, int]) -> _TiffInfo | None:
+    import tifffile
+
+    fpath = Path(key[0])
+
+    try:
+        with tifffile.TiffFile(fpath) as tif:
+            if not tif.is_ome:
+                return _TiffInfo(is_ome=False, binary_only=False)
+            omexml = tif.pages.first.description
+    # Malformed files raise far more than TiffFileError
+    # Guessing must not be where they fail: the caller
+    # may be napari's reader hook, which only expects "no reader"
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        root = ET.fromstring(omexml)
+    except ET.ParseError:
+        return _TiffInfo(is_ome=True, binary_only=False)
+    for elem in root:
+        if _local_tag(elem) == "BinaryOnly":
+            return _TiffInfo(
+                is_ome=True,
+                binary_only=True,
+                metadata_file=elem.get("MetadataFile") or None,
+            )
+    return _TiffInfo(
+        is_ome=True, binary_only=False, files=_ome_files(root), name=_ome_name(root)
+    )
+
+
+class _CompanionInfo(NamedTuple):
+    # See _ome_name
+    name: str
+    # Relative to the companion's directory
+    files: tuple[str, ...]
+
+
+def _read_companion(fpath: Path) -> _CompanionInfo | None:
+    """What an OME companion file describes, or None if it can't be parsed."""
+    if (key := _stat_key(fpath)) is None:
+        return None
+    return _read_companion_at(key)
+
+
+@functools.lru_cache(maxsize=1024)
+def _read_companion_at(key: tuple[str, int, int]) -> _CompanionInfo | None:
+    try:
+        root = ET.fromstring(Path(key[0]).read_bytes())
+    except (OSError, ET.ParseError):
+        return None
+    return _CompanionInfo(name=_ome_name(root), files=_ome_files(root))
+
+
+def _sibling_path(fpath: Path, name: str) -> Path:
+    """
+    A file an OME-TIFF names (its companion, or another file of its set),
+    which the spec makes relative to the naming file. Prefer the path as
+    given, so it compares equal to the same file listed directly, but fall
+    back to the symlink's target dir as Segment-Flow stages each image alone
+    as a symlink in a work dir.
+    """
+    sibling = fpath.parent / name
+    if sibling.is_file() or not fpath.is_symlink():
+        return sibling
+    return fpath.resolve().parent / name
+
+
+def _binary_only_companion(fpath: Path) -> Path | None:
+    """The existing companion of a binary-only OME-TIFF member, if it is one."""
+    if not fpath.name.lower().endswith((".tif", ".tiff")):
+        return None
+    info = _inspect_tiff(fpath)
+    if info is None or not info.binary_only or info.metadata_file is None:
+        return None
+    companion = _sibling_path(fpath, info.metadata_file)
+    return companion if companion.is_file() else None
+
+
+def _resolve_binary_only_reader(fpath: Path, metadata_file: str | None) -> type[Reader]:
+    from bioio_tifffile import Reader as TiffReader
+
+    fallback = (
+        "Reading it as a plain TIFF, so its scale is unreliable and other "
+        "channels are missing."
+    )
+    if metadata_file is None:
+        warnings.warn(
+            f"{fpath.name} is a binary-only OME-TIFF, but does not name the "
+            f"companion file holding its metadata. {fallback}",
+            stacklevel=4,
+        )
+        return TiffReader
+    companion = _sibling_path(fpath, metadata_file)
+    message = (
+        f"{fpath.name} is a binary-only OME-TIFF: its scale and the rest of "
+        f"its fileset (e.g. other channels) are described in {companion.name}"
+    )
+    if not companion.is_file():
+        warnings.warn(f"{message}, which was not found. {fallback}", stacklevel=4)
+        return TiffReader
+    try:
+        # Bio-Formats follows the pointer, so this reads the whole fileset,
+        # the same as opening the companion itself
+        return _bioformats_reader()
+    except ModuleNotFoundError:
+        warnings.warn(
+            f"{message}, which needs aiod_utils[bioformats] to read. {fallback}",
+            stacklevel=4,
+        )
+        return TiffReader
+
+
+def _resolve_tiff_reader(fpath: Path) -> type[Reader]:
+    from bioio_ome_tiff import Reader as OMETiffReader
+    from bioio_tifffile import Reader as TiffReader
+
+    info = _inspect_tiff(fpath)
+    if info is None:
+        # Missing or unreadable files keep the extension's reader, so the
+        # error surfaces where they are loaded
+        is_ome_name = fpath.name.lower().endswith((".ome.tiff", ".ome.tif"))
+        return OMETiffReader if is_ome_name else TiffReader
+    if not info.is_ome:
+        return TiffReader
+    if info.binary_only:
+        return _resolve_binary_only_reader(fpath, info.metadata_file)
+    # Images can be OME-TIFF without the .ome in their name, and tifffile
+    # would drop their metadata, so defer to OME-TIFF
+    try:
+        if OMETiffReader.is_supported_image(str(fpath)):
+            return OMETiffReader
+    # Invalid OME-XML surfaces as XML, pydantic or OSError, whichever
+    # ome-types hits first; all of them mean the same here
+    except Exception as e:  # noqa: BLE001
+        log.debug("bioio-ome-tiff rejected %s: %s", fpath, e)
+    warnings.warn(
+        f"{fpath.name} has OME metadata that bioio-ome-tiff could not validate. "
+        "Reading it as a plain TIFF, so its physical pixel sizes and channel "
+        "names are probably lost.",
+        stacklevel=3,
+    )
+    return TiffReader
+
+
+def _probe_plugins(fpath: Path) -> type[Reader] | None:
+    """
+    First installed plugin, in bioio's order, whose reader accepts the file.
+
+    Mirrors BioImage.determine_plugin, but over the filtered extension table,
+    and configures the JVM before Bio-Formats' probe can start it.
+    """
+    table = _reader_table()
+    ext = _match_extension(fpath.name)
+    if ext is None:
+        return None
+    for name in table.by_ext[ext]:
+        # _EXTRA_EXTENSIONS can name plugins that aren't installed
+        if (entry := table.entries.get(name)) is None:
+            continue
+        reader = entry.metadata.get_reader()
+        probe_path = fpath
+        if name == BIOFORMATS_PLUGIN:
+            _configure_bioformats_jvm()
+            probe_path = _bioformats_path(fpath)
+        try:
+            if reader.is_supported_image(str(probe_path)):
+                return reader
+        except FileNotFoundError:
+            raise
+        except UnsupportedFileFormatError:
+            pass  # Declined, so try the next plugin
+        # As bioio does: one plugin's broken probe must not hide another's
+        except Exception as e:  # noqa: BLE001
+            log.warning("Reader %s could not check %s: %s", name, fpath, e)
+    return None
+
+
+def resolve_reader(fpath: PathLike) -> type[Reader] | None:
+    """
+    Reader class for an image, or None if no installed plugin should read it.
+
+    This is the only reader detection to use: bioio's own (BioImage without a
+    reader, or BioImage.determine_plugin) ignores EXCLUDED_EXTENSIONS and can
+    start the JVM unconfigured.
+    """
+    fpath = Path(fpath)
+    name = fpath.name.lower()
+    try:
+        if name.endswith((".tif", ".tiff")):
+            return _resolve_tiff_reader(fpath)
+        if (module := _DEDICATED_READERS.get(fpath.suffix.lower())) is not None:
+            return importlib.import_module(module).Reader
+    except ModuleNotFoundError as e:
+        warnings.warn(
+            f"Recommended reader plugin {e.name} for {fpath.name} not installed",
+            stacklevel=2,
+        )
+    # Long tail of formats, or any other installed plugin (e.g. Bio-Formats)
+    # when the dedicated one is missing
+    return _probe_plugins(fpath)
+
+
+def fileset_entry_point(img_path: PathLike) -> Path:
+    """
+    The file that stands for the whole image ``img_path`` belongs to.
+
+    Any file of a multi-file OME-TIFF reads as the whole set, so one file
+    stands for it: the companion or master file a binary-only member points
+    at, or else the first file the set's metadata lists, which every file of
+    the set lists the same.
+    Anything else is its own entry point. For a batch of paths (e.g. a
+    folder), use group_images, which also groups other multi-file formats.
+    """
+    img_path = Path(img_path)
+    if (companion := _binary_only_companion(img_path)) is not None:
+        return companion
+    if not img_path.name.lower().endswith((".tif", ".tiff")):
+        return img_path
+    info = _inspect_tiff(img_path)
+    if info is not None and not info.binary_only and len(info.files) > 1:
+        first = _sibling_path(img_path, info.files[0])
+        if first.is_file():
+            # In a master-file set, a binary-only first file points at the master
+            return _binary_only_companion(first) or first
+    return img_path
+
+
+def _is_zarr_store(path: Path) -> bool:
+    return any((path / name).is_file() for name in (".zattrs", ".zgroup", "zarr.json"))
+
+
+def _zarr_attrs(path: Path) -> dict:
+    """
+    Root attributes of a Zarr store (v2 .zattrs, or v3 zarr.json, whose OME
+    attributes sit under "ome"), or {} if there are none.
+    """
+    for name in (".zattrs", "zarr.json"):
+        try:
+            doc = json.loads((path / name).read_text())
+        except (OSError, ValueError):
+            continue
+        attrs = doc.get("attributes", {}) if name == "zarr.json" else doc
+        return attrs.get("ome", attrs) if isinstance(attrs, dict) else {}
+    return {}
+
+
+def _bioformats2raw_series(path: Path) -> list[Path]:
+    """
+    Series of a bioformats2raw output (one OME-Zarr image per numbered
+    subgroup), or [] if ``path`` isn't one. bioio-ome-zarr refuses the root
+    of this layout but reads each series.
+    """
+    if "bioformats2raw.layout" not in _zarr_attrs(path):
+        return []
+    series = [p for p in path.iterdir() if p.name.isdigit() and _is_zarr_store(p)]
+    return sorted(series, key=lambda p: int(p.name))
+
+
+def _skip_reason(path: Path) -> str | None:
+    """Why ``path`` is not an image (or part of one) to load, if it isn't."""
+    name = path.name
+    if name.startswith("."):
+        return "hidden file"
+    if not path.exists():
+        return "not found"
+    if path.is_dir():
+        if name.lower().endswith(".zarr"):
+            return None
+        if _is_zarr_store(path):
+            return "Zarr store without a .zarr suffix, which an image ID needs"
+        return "folder"
+    if _match_extension(name) is None:
+        return "no reader for this file type"
+    return None
+
+
+def _wants_used_files(path: Path) -> bool:
+    """
+    Whether only Bio-Formats can tell which other files ``path`` uses
+    """
+    name = path.name.lower()
+    if (
+        path.is_dir()
+        or name.endswith((".tif", ".tiff", COMPANION_EXT))
+        or path.suffix.lower() in _DEDICATED_READERS
+    ):
+        return False
+    ext = _match_extension(name)
+    return ext is not None and _reader_table().by_ext[ext][0] == BIOFORMATS_PLUGIN
+
+
+def _bioformats_datasets(
+    paths: list[Path], claimed: Container[Path]
+) -> Iterator[tuple[Path, tuple[Path, list[Path]] | None]]:
+    """
+    For each of ``paths``, the entry point and files of its dataset according
+    to Bio-Formats, or None if it can't open it.
+
+    Paths already in ``claimed`` (by resolved path) when reached are passed
+    over, so a dataset is opened once however many of its files are given.
+    """
+    try:
+        from bffile import BioFile
+    except ModuleNotFoundError:
+        return
+    _configure_bioformats_jvm()
+    for path in paths:
+        if path.resolve() in claimed:
+            continue
+        try:
+            with BioFile(_bioformats_path(path), meta=False) as bf:
+                used = [Path(f) for f in bf.used_files()]
+                headers = [Path(f) for f in bf.used_files(metadata_only=True)]
+        # Bio-Formats raises many kinds of Java exception for files it can't read
+        except Exception as e:  # noqa: BLE001
+            log.info("Bio-Formats could not open %s: %s", path, e)
+            yield path, None
+            continue
+        # A header file (e.g. .ics over .ids) is the same whichever file was
+        # opened, but may be a side file (e.g. a .log) that isn't an image
+        entry = next((f for f in (*headers, *used) if _wants_used_files(f)), path)
+        yield path, (entry, used)
+
+
+@dataclass(frozen=True)
+class ImageGroups:
+    """
+    The images a set of paths holds: ``images`` are their entry points, one
+    per image, and ``skipped`` maps each path that is not an image (or part
+    of one) to why.
+    """
+
+    images: list[Path]
+    skipped: dict[Path, str]
+
+
+def group_images(img_paths: Iterable[PathLike]) -> ImageGroups:
+    """
+    Group paths (e.g. a folder's contents) into the images they make up.
+
+    A multi-file dataset becomes one image, given by its entry point: an OME
+    companion claims the TIFFs it names, the files of a multi-file OME-TIFF
+    share one (see fileset_entry_point), and any other Bio-Formats entry
+    point claims the files Bio-Formats says it uses. Every other readable
+    path is an image of its own, and the rest are skipped. Only the
+    Bio-Formats case starts the JVM, and only when such a file is present.
+    """
+    skipped: dict[Path, str] = {}
+    candidates = []
+    for p in map(Path, img_paths):
+        if (reason := _skip_reason(p)) is not None:
+            skipped[p] = reason
+        else:
+            candidates.append(p)
+    # Members (by resolved path) -> the entry point that reads them
+    claimed: dict[Path, Path] = {}
+
+    def claim(entry: Path, files: Iterable[Path]) -> None:
+        for f in files:
+            claimed.setdefault(f.resolve(), entry)
+
+    for p in candidates:
+        if p.name.lower().endswith(COMPANION_EXT) and (info := _read_companion(p)):
+            claim(p, (p.resolve().parent / f for f in info.files))
+    unclaimed = [
+        p for p in candidates if p.resolve() not in claimed and _wants_used_files(p)
+    ]
+    if unclaimed:
+        given = {p.resolve(): p for p in candidates}
+        for p, dataset in _bioformats_datasets(unclaimed, claimed):
+            if dataset is None:
+                skipped[p] = "Bio-Formats could not open it"
+            else:
+                entry, used = dataset
+                claim(given.get(entry.resolve(), entry), used)
+    entry_points: dict[Path, Path] = {}
+    for p in candidates:
+        if p in skipped:
+            continue
+        entry = claimed.get(p.resolve()) or fileset_entry_point(p)
+        entry_points.setdefault(entry.resolve(), entry)
+    return ImageGroups(images=list(entry_points.values()), skipped=skipped)
+
+
+def images_in_folder(folder: PathLike) -> ImageGroups:
+    """
+    The images in a folder a user picked: the folder itself if it is one (an
+    OME-Zarr), otherwise its contents grouped by group_images.
+    """
+    folder = Path(folder)
+    if folder.name.lower().endswith(".zarr") and folder.is_dir():
+        return ImageGroups(images=[folder], skipped={})
+    return group_images(sorted(folder.iterdir()))
 
 
 @dataclass(frozen=True)
@@ -162,32 +699,51 @@ def get_image_id(img_path: str | Path) -> ImageId:
 
     Centralised function here gives a better source of truth across e.g. Napari & Nextflow
     for expected filenames
+
+    A multi-file dataset gets the same ID from whichever of its files is given
+    (see fileset_entry_point), named by its metadata or its folder rather than
+    by an entry point whose name is fixed by the format. Every other file is
+    named by its own file name.
     """
-    name = Path(img_path).name
-    if not Path(img_path).suffix:
+    entry = fileset_entry_point(img_path)
+    name = entry.name
+    if not entry.suffix:
         raise ValueError(
             f"Image path {img_path} has no extension, which is not supported!"
         )
-    name_lower = name.lower()
-
-    # get_plugins() returns extensions from all installed bioio reader plugins
-    extension_mapping = get_plugins(use_cache=True)
-    candidates = set(extension_mapping)
-    # bioio-ome-zarr reader only lists .zarr as supported (not .ome.zarr!)
-    # So add .ome.zarr manually (for now)
-    candidates.add(".ome.zarr")
-
-    # Match the longest recognized extension against the filename's end
-    # We match bioio and match e.g. .ome.tiff first over .tiff
-    for ext in sorted(candidates, key=len, reverse=True):
-        if name_lower.endswith(ext):
-            return ImageId(stem=name[: -len(ext)], ext=name[-len(ext) :])
+    # Same extension table resolve_reader probes, so an ID never exists for a
+    # file it would not even try to read
+    if (ext := _match_extension(name)) is not None:
+        stem = _dataset_name(entry, ext) or name[: -len(ext)]
+        return ImageId(stem=stem, ext=name[-len(ext) :])
     # If still no match, then raise an error so we can avoid more obscure errors later in the pipeline
     raise ValueError(
         f"Image path {img_path} has an unrecognized extension "
         f"'{Path(img_path).suffix}' - no installed bioio reader supports it. "
-        f"Accepted extensions: {sorted(candidates)}"
+        f"Accepted extensions: {sorted(_reader_table().by_ext)}"
     )
+
+
+def _dataset_name(entry: Path, ext: str) -> str | None:
+    """
+    Name of the dataset a multi-file entry point opens: its metadata's name
+    (see _ome_name), else its folder.
+    """
+    if ext == COMPANION_EXT:
+        info = _read_companion(entry)
+    elif entry.name.lower().endswith((".tif", ".tiff")):
+        info = _inspect_tiff(entry)
+        if info is None or len(info.files) < 2:
+            # A single file, named by its own file name
+            return None
+    elif entry.name.lower() in _FIXED_NAME_ENTRY_POINTS:
+        info = None
+    else:
+        return None
+    if info is not None and info.name:
+        return info.name.translate(_UNSAFE_NAME_CHARS)
+    # Resolved, as a staged symlink's own folder is a Nextflow work dir
+    return entry.resolve().parent.name or None
 
 
 def validate_image_ids(img_paths: Sequence[PathLike]) -> list[ImageId]:
@@ -350,12 +906,82 @@ def load_image(
     fpath: PathLike,
     reader: type[Reader] | None = None,
 ) -> BioImage:
-    # Load the image with the requested reader
-    # If no reader provided, guess an appropriate plugin or fall back on bioio default plugin order
     fpath = Path(fpath)
     if not fpath.exists():
         raise FileNotFoundError(f"File {fpath} does not exist.")
-    return BioImage(fpath, reader=reader or _guess_reader(fpath))
+    resolved = reader is None
+    # Never hand BioImage reader=None: it would redo detection over bioio's
+    # unfiltered plugins (see resolve_reader)
+    if resolved and (reader := resolve_reader(fpath)) is None:
+        raise UnsupportedFileFormatError(
+            "aiod_utils", str(fpath), msg_extra=_missing_reader_hint()
+        )
+    # Multi-file formats find their other files next to the path they are
+    # given, which a symlink staged alone (as in a Nextflow work dir) hides
+    read_path = fpath.resolve()
+    n_series = 1
+    if fpath.is_dir() and (series := _bioformats2raw_series(read_path)):
+        # The root stays the entry point (and so the ID); only the read moves
+        read_path, n_series = series[0], len(series)
+    try:
+        img = BioImage(read_path, reader=reader)
+        # Some readers (e.g. bioio-nd2) open lazily, so a bad file only fails here
+        n_scenes = len(img.scenes)
+    except Exception as e:
+        if (companion := _binary_only_companion(fpath)) is not None:
+            e.add_note(
+                f"{fpath.name} is a member of a binary-only OME-TIFF fileset, "
+                f"read through its companion {companion}"
+            )
+        if not resolved or (fallback := _bioformats_fallback(fpath, reader)) is None:
+            raise
+        warnings.warn(
+            f"{reader.__module__} could not read {fpath.name} ({e}); reading it "
+            "with Bio-Formats, which may give a partial image if it is damaged",
+            stacklevel=2,
+        )
+        try:
+            img = BioImage(read_path, reader=fallback)
+            n_scenes = len(img.scenes)
+        except Exception as bf_error:  # noqa: BLE001
+            e.add_note(f"Bio-Formats could not read it either: {bf_error}")
+            raise e from None
+    if (n_scenes := max(n_series, n_scenes)) > 1:
+        # TODO (notes/scenes-support.md): one image per scene
+        warnings.warn(
+            f"{fpath.name} holds {n_scenes} images (scenes/series); only the "
+            "first is used.",
+            stacklevel=2,
+        )
+    return img
+
+
+def _bioformats_fallback(fpath: Path, failed: type[Reader]) -> type[Reader] | None:
+    """
+    Bio-Formats reader to retry ``fpath`` with after ``failed`` could not
+    open it, or None if Bio-Formats is not installed or does not claim it.
+    """
+    if _is_bioformats(failed) or (ext := _match_extension(fpath.name)) is None:
+        return None
+    if BIOFORMATS_PLUGIN not in _reader_table().by_ext[ext]:
+        return None
+    try:
+        return _bioformats_reader()
+    except ModuleNotFoundError:
+        return None
+
+
+def _missing_reader_hint() -> str | None:
+    try:
+        import bioio_bioformats  # noqa: F401
+    except ModuleNotFoundError:
+        return (
+            "No installed reader accepts it. Install the bioformats extra "
+            "(aiod_utils[bioformats], or aiod_napari[bioformats] for napari), "
+            "or convert the file first with bioformats2raw and point at the "
+            "converted .zarr output."
+        )
+    return None
 
 
 def save_image(

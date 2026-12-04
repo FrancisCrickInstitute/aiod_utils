@@ -72,7 +72,7 @@ def test_get_image_id_ome_zarr_needs_no_plugin_registration(monkeypatch):
     # registers the bare .zarr it is built from
     import aiod_utils.io as io_mod
 
-    monkeypatch.setattr(io_mod, "get_plugins", lambda use_cache=True: {".tiff": None})
+    monkeypatch.setattr(io_mod, "get_plugins", lambda use_cache=True: {".tiff": []})
     assert get_image_id("cell.ome.zarr").value == "cell_ome_zarr"
 
 
