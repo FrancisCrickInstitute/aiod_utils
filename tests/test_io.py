@@ -1221,3 +1221,31 @@ def test_group_images_claims_bioformats_multi_file_datasets(tmp_path):
     groups = group_images(sorted(tmp_path.iterdir()))
     assert groups.images == [plain, header]
     assert load_image(header).dims.X == 8
+
+
+# ── chunk_dims ────────────────────────────────────────────────────────────────
+
+
+def test_load_image_chunk_dims_one_chunk_per_plane(tmp_path):
+    import numpy as np
+    import tifffile
+
+    from aiod_utils.io import load_image
+
+    path = tmp_path / "stack.tiff"
+    tifffile.imwrite(path, np.zeros((5, 8, 9), np.uint8), photometric="minisblack")
+    default = load_image(path).get_image_dask_data("ZYX")
+    per_plane = load_image(path, chunk_dims=["Y", "X"]).get_image_dask_data("ZYX")
+    assert default.chunksize == (5, 8, 9)
+    assert per_plane.chunksize == (1, 8, 9)
+
+
+def test_load_image_chunk_dims_ignored_by_readers_without_it(tmp_path):
+    import numpy as np
+
+    from aiod_utils.io import load_image, save_image
+
+    path = tmp_path / "stack.ome.zarr"
+    save_image(np.zeros((1, 5, 8, 9), np.uint8), path, dim_order="CZYX")
+    # bioio-ome-zarr's Reader has no chunk_dims; passing it must not break loading
+    assert load_image(path, chunk_dims=["Y", "X"]).get_image_dask_data("ZYX").shape == (5, 8, 9)

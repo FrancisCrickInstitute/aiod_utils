@@ -1,5 +1,6 @@
 import functools
 import importlib
+import inspect
 import json
 import logging
 import os
@@ -905,6 +906,7 @@ def load_image_data(
 def load_image(
     fpath: PathLike,
     reader: type[Reader] | None = None,
+    chunk_dims: Sequence[str] | None = None,
 ) -> BioImage:
     fpath = Path(fpath)
     if not fpath.exists():
@@ -924,7 +926,7 @@ def load_image(
         # The root stays the entry point (and so the ID); only the read moves
         read_path, n_series = series[0], len(series)
     try:
-        img = BioImage(read_path, reader=reader)
+        img = BioImage(read_path, reader=reader, **_chunk_kwargs(reader, chunk_dims))
         # Some readers (e.g. bioio-nd2) open lazily, so a bad file only fails here
         n_scenes = len(img.scenes)
     except Exception as e:
@@ -941,7 +943,9 @@ def load_image(
             stacklevel=2,
         )
         try:
-            img = BioImage(read_path, reader=fallback)
+            img = BioImage(
+                read_path, reader=fallback, **_chunk_kwargs(fallback, chunk_dims)
+            )
             n_scenes = len(img.scenes)
         except Exception as bf_error:  # noqa: BLE001
             e.add_note(f"Bio-Formats could not read it either: {bf_error}")
@@ -982,6 +986,15 @@ def _missing_reader_hint() -> str | None:
             "converted .zarr output."
         )
     return None
+
+
+def _chunk_kwargs(reader, chunk_dims):
+    # Only readers whose __init__ takes chunk_dims get it; the others would raise
+    if chunk_dims is None:
+        return {}
+    if "chunk_dims" not in inspect.signature(reader.__init__).parameters:
+        return {}
+    return {"chunk_dims": list(chunk_dims)}
 
 
 def save_image(
